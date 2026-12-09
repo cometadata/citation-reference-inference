@@ -1,0 +1,13 @@
+model_id: cometadata/citation-parsing-qwen3-4b-multilingual
+stage: citation
+max_model_len: 2048
+max_tokens: 512
+first_pass_max_tokens: 384
+retry_max_tokens: 512
+temperature: 0.0
+precision: auto
+quantization: auto
+kv_cache_dtype: auto
+enable_prefix_caching: true
+enable_chunked_prefill: true
+length_sort: true

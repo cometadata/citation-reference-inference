@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "citation-reference-inference"
+version = "0.1.0"
+description = "Production vLLM inference and evaluation package for multilingual reference segmentation and JATS citation parsing."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "cometadata"},
+]
+keywords = [
+    "citations",
+    "reference-segmentation",
+    "jats",
+    "vllm",
+    "qwen3",
+    "scholarly-metadata",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "pymupdf>=1.24.0",
+    "huggingface-hub>=0.25.0",
+    "datasets>=3.0.0",
+    "pyarrow>=12.0.0",
+    "requests>=2.31.0",
+    "openai>=1.40.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+offline = [
+    "vllm>=0.16.0",
+    "transformers>=4.48.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+citation-ref = "citation_reference_inference.cli:main"
+citation_reference_inference = "citation_reference_inference.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["citation_reference_inference*"]
+exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+citation_reference_inference = ["models/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

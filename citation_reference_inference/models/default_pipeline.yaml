@@ -1,0 +1,48 @@
+name: default_pipeline
+segmentation:
+  model_id: cometadata/reference-segmentation-qwen3-4b
+  stage: segmentation
+  max_model_len: 16384
+  max_tokens: 1024
+  first_pass_max_tokens: 1024
+  retry_max_tokens: 1536
+  temperature: 0.0
+  precision: auto
+  quantization: auto
+  kv_cache_dtype: auto
+  enable_prefix_caching: true
+  enable_chunked_prefill: true
+  length_sort: true
+  prompt_variant: default
+  back_fraction: 0.65
+citation:
+  model_id: cometadata/citation-parsing-qwen3-4b-multilingual
+  stage: citation
+  max_model_len: 2048
+  max_tokens: 512
+  first_pass_max_tokens: 384
+  retry_max_tokens: 512
+  temperature: 0.0
+  precision: auto
+  quantization: auto
+  kv_cache_dtype: auto
+  enable_prefix_caching: true
+  enable_chunked_prefill: true
+  length_sort: true
+mitigations:
+  sliding_window_overlap_blocks: 30
+  sliding_window_max_tokens: 14500
+  selective_guided_retry: true
+  presplit_merged_refs: false
+  skip_running_headers: true
+execution:
+  backend: offline
+  pdf_chunk_size: 500
+  shard_size: 50000
+  batch_size: 4096
+  dual_resident: false
+  max_concurrency: 64
+  request_timeout_s: 120.0
+  max_retries: 3
+  resume: true
+  write_parquet: false
