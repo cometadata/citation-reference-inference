@@ -21,6 +21,8 @@ from citation_reference_inference.config import (
     PipelineConfig,
     StageConfig,
     StageModelConfig,
+    default_citation_config,
+    default_segmentation_config,
     list_bundled_configs,
     load_config,
     load_stage_config,
@@ -32,6 +34,7 @@ from citation_reference_inference.gpu import (
     get_physical_gpu_ids,
     recommend_pipeline_gpu_split,
     recommend_vllm_kwargs,
+    resolve_stage_vllm_kwargs,
     supports_native_fp8,
 )
 
@@ -229,6 +232,107 @@ class TestConfigLoadingAndValidation(unittest.TestCase):
 
         self.assertEqual(violations, [], msg="\n".join(violations))
 
+    def test_throughput_config_fields_normalization_and_validation(self) -> None:
+        seg_def = default_segmentation_config()
+        cit_def = default_citation_config()
+        self.assertEqual(seg_def.tuning_profile, "standard")
+        self.assertEqual(cit_def.tuning_profile, "standard")
+        self.assertIsNone(cit_def.block_size)
+        self.assertIsNone(cit_def.attention_backend)
+        self.assertIsNone(cit_def.async_scheduling)
+        self.assertIsNone(cit_def.speculative_method)
+        self.assertIsNone(cit_def.num_speculative_tokens)
+
+        exe_def = ExecutionConfig()
+        self.assertEqual(exe_def.batch_size, 4096)
+        self.assertEqual(exe_def.max_concurrency, 64)
+        self.assertIsNone(exe_def.pdf_workers)
+        self.assertEqual(exe_def.super_chunk_docs, 2500)
+
+        bundled_pipe = load_config("default_pipeline", force_fallback_yaml=True)
+        self.assertEqual(bundled_pipe.segmentation.tuning_profile, "throughput")
+        self.assertEqual(bundled_pipe.citation.tuning_profile, "throughput")
+        self.assertEqual(bundled_pipe.execution.batch_size, 16384)
+        self.assertEqual(bundled_pipe.execution.max_concurrency, 512)
+        self.assertEqual(bundled_pipe.execution.super_chunk_docs, 2500)
+        self.assertEqual(
+            load_stage_config("citation_parsing_qwen3_4b_multilingual").tuning_profile,
+            "throughput",
+        )
+        self.assertEqual(
+            load_stage_config("reference_segmentation_qwen3_4b").tuning_profile,
+            "throughput",
+        )
+
+        fp8_cfg = cit_def.with_overrides(quantization="fp8", kv_cache_dtype="bfloat16")
+        self.assertEqual(fp8_cfg.quantization, "fp8")
+        self.assertEqual(fp8_cfg.resolve_precision(), "fp8")
+        self.assertEqual(fp8_cfg.kv_cache_dtype, "bf16")
+
+        norm_cfg = cit_def.with_overrides(
+            tuning_profile="  THROUGHPUT ",
+            block_size=16,
+            attention_backend=" flashinfer ",
+            async_scheduling=True,
+            speculative_method=" SUFFIX ",
+            num_speculative_tokens=6,
+        )
+        self.assertEqual(norm_cfg.tuning_profile, "throughput")
+        self.assertEqual(norm_cfg.block_size, 16)
+        self.assertEqual(norm_cfg.attention_backend, "FLASHINFER")
+        self.assertTrue(norm_cfg.async_scheduling)
+        self.assertEqual(norm_cfg.speculative_method, "suffix")
+        self.assertEqual(norm_cfg.num_speculative_tokens, 6)
+
+        cleared = norm_cfg.with_overrides(attention_backend="auto", speculative_method="none")
+        self.assertIsNone(cleared.attention_backend)
+        self.assertIsNone(cleared.speculative_method)
+        cleared_none = norm_cfg.with_overrides(attention_backend="none", speculative_method=" ")
+        self.assertIsNone(cleared_none.attention_backend)
+        self.assertIsNone(cleared_none.speculative_method)
+
+        pipe_ov = PipelineConfig().with_overrides(
+            kv_cache_dtype="bf16",
+            tuning_profile="throughput",
+            block_size=32,
+            attention_backend="flash_attn",
+            async_scheduling=False,
+            speculative_method="ngram",
+            num_speculative_tokens=4,
+            pdf_workers=8,
+            super_chunk_docs=1000,
+        )
+        for stage_cfg in (pipe_ov.segmentation, pipe_ov.citation):
+            self.assertEqual(stage_cfg.kv_cache_dtype, "bf16")
+            self.assertEqual(stage_cfg.tuning_profile, "throughput")
+            self.assertEqual(stage_cfg.block_size, 32)
+            self.assertEqual(stage_cfg.attention_backend, "FLASH_ATTN")
+            self.assertIs(stage_cfg.async_scheduling, False)
+            self.assertEqual(stage_cfg.speculative_method, "ngram")
+            self.assertEqual(stage_cfg.num_speculative_tokens, 4)
+        self.assertEqual(pipe_ov.execution.pdf_workers, 8)
+        self.assertEqual(pipe_ov.execution.super_chunk_docs, 1000)
+
+        for bad_kwargs in (
+            {"quantization": "fp8_per_block"},
+            {"quantization": "int4"},
+            {"tuning_profile": "turbo"},
+            {"block_size": 12},
+            {"block_size": True},
+            {"async_scheduling": "yes"},
+            {"speculative_method": "medusa"},
+            {"num_speculative_tokens": 0},
+            {"num_speculative_tokens": 17},
+            {"num_speculative_tokens": True},
+        ):
+            with self.assertRaises(ValueError):
+                cit_def.with_overrides(**bad_kwargs)
+
+        with self.assertRaises(ValueError):
+            ExecutionConfig(pdf_workers=0)
+        with self.assertRaises(ValueError):
+            ExecutionConfig(super_chunk_docs=0)
+
 
 class TestGPUAutoTuning(unittest.TestCase):
     def test_supports_native_fp8_across_architectures(self) -> None:
@@ -348,6 +452,181 @@ class TestGPUAutoTuning(unittest.TestCase):
         self.assertEqual(
             recommend_pipeline_gpu_split(8, l40s_8),
             ([0, 1, 2], [3, 4, 5, 6, 7]),
+        )
+
+    def test_recommend_vllm_kwargs_throughput_profile_tiers_and_attention(self) -> None:
+        h200 = [GPUInfo(0, "NVIDIA H200", 141_000, (9, 0))]
+        h100 = [GPUInfo(0, "NVIDIA H100", 81_920, (9, 0))]
+        a100 = [GPUInfo(0, "NVIDIA A100-SXM4-80GB", 81_920, (8, 0))]
+        l40s = [GPUInfo(0, "NVIDIA L40S", 46_068, (8, 9))]
+        l4 = [GPUInfo(0, "NVIDIA L4", 24_000, (8, 9))]
+
+        with self.assertRaises(ValueError):
+            recommend_vllm_kwargs(h200, "citation", tuning_profile="invalid")
+
+        std_cit = recommend_vllm_kwargs(h200, "citation", tuning_profile="standard")
+        for key in ("block_size", "async_scheduling", "disable_log_stats", "compilation_config", "attention_backend"):
+            self.assertNotIn(key, std_cit)
+
+        h200_cit = recommend_vllm_kwargs(h200, "citation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(h200_cit["gpu_memory_utilization"], 0.92)
+        self.assertEqual(h200_cit["max_num_seqs"], 2048)
+        self.assertEqual(h200_cit["max_num_batched_tokens"], 65536)
+        self.assertEqual(h200_cit["block_size"], 16)
+        self.assertTrue(h200_cit["async_scheduling"])
+        self.assertTrue(h200_cit["disable_log_stats"])
+        self.assertEqual(h200_cit["attention_backend"], "FLASHINFER")
+        self.assertEqual(h200_cit["compilation_config"]["max_cudagraph_capture_size"], 2048)
+        self.assertEqual(h200_cit["compilation_config"]["cudagraph_capture_sizes"][-1], 2048)
+        self.assertNotIn("pass_config", h200_cit["compilation_config"])
+
+        h200_cit_bf16 = recommend_vllm_kwargs(h200, "citation", precision="bf16", tuning_profile="throughput")
+        self.assertEqual(h200_cit_bf16["max_num_seqs"], 1024)
+        self.assertEqual(h200_cit_bf16["max_num_batched_tokens"], 32768)
+        self.assertEqual(h200_cit_bf16["attention_backend"], "FLASHINFER")
+        self.assertEqual(h200_cit_bf16["compilation_config"]["max_cudagraph_capture_size"], 1024)
+
+        h200_seg = recommend_vllm_kwargs(h200, "segmentation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(h200_seg["max_num_seqs"], 256)
+        self.assertEqual(h200_seg["max_num_batched_tokens"], 65536)
+        self.assertNotIn("attention_backend", h200_seg)
+        self.assertEqual(h200_seg["compilation_config"]["max_cudagraph_capture_size"], 256)
+
+        h100_cit = recommend_vllm_kwargs(h100, "citation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(h100_cit["max_num_seqs"], 1536)
+        self.assertEqual(h100_cit["max_num_batched_tokens"], 65536)
+        self.assertEqual(h100_cit["attention_backend"], "FLASHINFER")
+        self.assertEqual(h100_cit["compilation_config"]["max_cudagraph_capture_size"], 1536)
+        self.assertEqual(h100_cit["compilation_config"]["cudagraph_capture_sizes"][-1], 1536)
+
+        a100_cit = recommend_vllm_kwargs(a100, "citation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(a100_cit["max_num_seqs"], 1024)
+        self.assertEqual(a100_cit["max_num_batched_tokens"], 32768)
+        self.assertNotIn("attention_backend", a100_cit)
+
+        l40s_cit = recommend_vllm_kwargs(l40s, "citation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(l40s_cit["gpu_memory_utilization"], 0.92)
+        self.assertEqual(l40s_cit["max_num_seqs"], 1024)
+        self.assertEqual(l40s_cit["max_num_batched_tokens"], 32768)
+        self.assertEqual(l40s_cit["attention_backend"], "FLASHINFER")
+
+        l40s_cit_bf16 = recommend_vllm_kwargs(l40s, "citation", precision="bf16", tuning_profile="throughput")
+        self.assertEqual(l40s_cit_bf16["max_num_seqs"], 512)
+        self.assertEqual(l40s_cit_bf16["max_num_batched_tokens"], 16384)
+
+        l40s_seg = recommend_vllm_kwargs(l40s, "segmentation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(l40s_seg["max_num_seqs"], 128)
+        self.assertEqual(l40s_seg["max_num_batched_tokens"], 32768)
+        self.assertNotIn("attention_backend", l40s_seg)
+
+        l4_cit = recommend_vllm_kwargs(l4, "citation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(l4_cit["gpu_memory_utilization"], 0.88)
+        self.assertEqual(l4_cit["max_num_seqs"], 512)
+        self.assertEqual(l4_cit["max_num_batched_tokens"], 16384)
+        self.assertEqual(l4_cit["attention_backend"], "FLASHINFER")
+
+        l4_cit_bf16 = recommend_vllm_kwargs(l4, "citation", precision="bf16", tuning_profile="throughput")
+        self.assertEqual(l4_cit_bf16["max_num_seqs"], 256)
+        self.assertEqual(l4_cit_bf16["max_num_batched_tokens"], 8192)
+
+        l4_seg = recommend_vllm_kwargs(l4, "segmentation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(l4_seg["max_num_seqs"], 64)
+        self.assertEqual(l4_seg["max_num_batched_tokens"], 16384)
+        self.assertNotIn("attention_backend", l4_seg)
+
+        empty_cit = recommend_vllm_kwargs([], "citation", precision="auto", tuning_profile="throughput")
+        self.assertEqual(empty_cit["max_num_seqs"], 256)
+        self.assertEqual(empty_cit["max_num_batched_tokens"], 8192)
+        self.assertNotIn("attention_backend", empty_cit)
+
+    def test_resolve_stage_vllm_kwargs_coresident_kv_speculative_and_reclamp(self) -> None:
+        h200 = [GPUInfo(0, "NVIDIA H200", 141_000, (9, 0))]
+        a100 = [GPUInfo(0, "NVIDIA A100-SXM4-80GB", 81_920, (8, 0))]
+        l40s = [GPUInfo(0, "NVIDIA L40S", 46_068, (8, 9))]
+        l4 = [GPUInfo(0, "NVIDIA L4", 24_000, (8, 9))]
+
+        # Co-resident (< 75 GB at gmu=0.42) halves max_num_seqs and max_num_batched_tokens and re-clamps graphs.
+        l40s_cit_co = resolve_stage_vllm_kwargs(
+            default_citation_config().with_overrides(
+                tuning_profile="throughput",
+                gpu_memory_utilization=0.42,
+            ),
+            l40s,
+        )
+        self.assertEqual(l40s_cit_co["gpu_memory_utilization"], 0.42)
+        self.assertEqual(l40s_cit_co["max_num_seqs"], 512)
+        self.assertEqual(l40s_cit_co["max_num_batched_tokens"], 16384)
+        self.assertEqual(l40s_cit_co["compilation_config"]["max_cudagraph_capture_size"], 512)
+        self.assertEqual(l40s_cit_co["compilation_config"]["cudagraph_capture_sizes"][-1], 512)
+
+        l4_seg_co = resolve_stage_vllm_kwargs(
+            default_segmentation_config().with_overrides(
+                tuning_profile="throughput",
+                gpu_memory_utilization=0.42,
+            ),
+            l4,
+        )
+        self.assertEqual(l4_seg_co["max_num_seqs"], 64)
+        self.assertEqual(l4_seg_co["max_num_batched_tokens"], 8192)
+        self.assertEqual(l4_seg_co["compilation_config"]["max_cudagraph_capture_size"], 64)
+
+        # >= 75 GB GPUs keep full batch capacity under co-resident gmu=0.42.
+        h200_cit_co = resolve_stage_vllm_kwargs(
+            default_citation_config().with_overrides(
+                tuning_profile="throughput",
+                gpu_memory_utilization=0.42,
+            ),
+            h200,
+        )
+        self.assertEqual(h200_cit_co["max_num_seqs"], 2048)
+        self.assertEqual(h200_cit_co["max_num_batched_tokens"], 65536)
+
+        # Explicit max_num_seqs skips co-resident halving and still re-clamps compilation_config.
+        l40s_explicit = resolve_stage_vllm_kwargs(
+            default_citation_config().with_overrides(
+                tuning_profile="throughput",
+                gpu_memory_utilization=0.42,
+                max_num_seqs=300,
+            ),
+            l40s,
+        )
+        self.assertEqual(l40s_explicit["max_num_seqs"], 300)
+        self.assertEqual(l40s_explicit["compilation_config"]["max_cudagraph_capture_size"], 300)
+        self.assertEqual(l40s_explicit["compilation_config"]["cudagraph_capture_sizes"][-1], 256)
+
+        # kv_cache_dtype="bf16" maps to "auto" while keeping FP8 weights; fp8 KV on A100 falls back to "auto".
+        h200_bf16_kv = resolve_stage_vllm_kwargs(
+            default_citation_config().with_overrides(kv_cache_dtype="bf16"),
+            h200,
+        )
+        self.assertEqual(h200_bf16_kv["quantization"], "fp8")
+        self.assertEqual(h200_bf16_kv["kv_cache_dtype"], "auto")
+
+        a100_fp8_kv = resolve_stage_vllm_kwargs(
+            default_citation_config().with_overrides(kv_cache_dtype="fp8"),
+            a100,
+        )
+        self.assertEqual(a100_fp8_kv["kv_cache_dtype"], "auto")
+
+        # Speculative decoding and explicit stage overrides apply even under bf16 precision_override.
+        spec_kwargs = resolve_stage_vllm_kwargs(
+            default_citation_config().with_overrides(
+                tuning_profile="throughput",
+                block_size=32,
+                async_scheduling=False,
+                attention_backend="flash_attn",
+                speculative_method="suffix",
+            ),
+            h200,
+            precision_override="bf16",
+        )
+        self.assertNotIn("quantization", spec_kwargs)
+        self.assertEqual(spec_kwargs["block_size"], 32)
+        self.assertIs(spec_kwargs["async_scheduling"], False)
+        self.assertEqual(spec_kwargs["attention_backend"], "FLASH_ATTN")
+        self.assertEqual(
+            spec_kwargs["speculative_config"],
+            {"method": "suffix", "num_speculative_tokens": 5},
         )
 
 

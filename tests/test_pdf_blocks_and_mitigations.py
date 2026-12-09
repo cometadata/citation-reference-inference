@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+import pickle
+import re
 import sys
+import tempfile
+from typing import Any
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -14,7 +19,10 @@ if str(REPO_ROOT) not in sys.path:
 from citation_reference_inference.pdf_blocks import (
     PROMPT_OVERHEAD_TOKENS,
     VisualBlock,
+    _estimate_body_tokens,
+    _extract_back_matter_task,
     build_sliding_windows,
+    build_sliding_windows_with_text,
     estimate_tokens,
     extract_back_matter_blocks,
     extract_reference_strings_from_blocks,
@@ -171,6 +179,127 @@ class TestSlidingWindowsAndStitching(unittest.TestCase):
         self.assertEqual(stitched["start"], 210)
         self.assertGreaterEqual(stitched["end"], 236)
         self.assertEqual(stitched["ref_starts"], [210, 234])
+
+    def test_estimate_body_tokens_bytes_translate_parity_and_visual_block_slots(self) -> None:
+        blk = VisualBlock(0, 1, (1.0, 2.0, 3.0, 4.0), "Sample text")
+        self.assertTrue(hasattr(VisualBlock, "__slots__"))
+        self.assertFalse(hasattr(blk, "__dict__"))
+        self.assertEqual(pickle.loads(pickle.dumps(blk)), blk)
+
+        ref_punct_re = re.compile(r"[\n\r!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~]")
+
+        def _ref_estimate(text: str) -> int:
+            if not text:
+                return 0
+            utf8_len = len(text.encode("utf-8"))
+            if utf8_len == len(text):
+                ascii_text = text
+                non_ascii_bytes = 0
+            else:
+                ascii_text = text.encode("ascii", "ignore").decode("ascii")
+                non_ascii_bytes = utf8_len - len(ascii_text)
+            ascii_digits = sum(ascii_text.count(d) for d in "0123456789")
+            ascii_punct_or_nl = len(ascii_text) - len(ref_punct_re.sub("", ascii_text))
+            ascii_other = max(0, len(ascii_text) - ascii_digits - ascii_punct_or_nl)
+            qwen_est = int(
+                math.ceil(
+                    ascii_digits * 1.0
+                    + ascii_punct_or_nl * 0.75
+                    + ascii_other * 0.28
+                    + non_ascii_bytes * 0.55
+                )
+            )
+            return max(len(text) // 3, int(utf8_len * 0.36), qwen_est)
+
+        samples = [
+            "",
+            "Plain ASCII academic citation text with spaces and\ttabs.",
+            "0123456789 2024(12): 101-118. https://doi.org/10.1000/xyz_99",
+            "\n\r!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
+            "\u4e2d\u6587\u53c2\u8003\u6587\u732e [1] \u738b\u5c0f\u660e (2023). \u81ea\u7136\u8bed\u8a00\u5904\u7406\u7814\u7a76, 12(3): 45-59.",
+            "\u0421\u043f\u0438\u0441\u043e\u043a \u043b\u0438\u0442\u0435\u0440\u0430\u0442\u0443\u0440\u044b: \u0418\u0432\u0430\u043d\u043e\u0432 \u0410.\u0412. (2020) \u0422. 2, \u0421. 15-28.",
+            "\u0627\u0644\u0645\u0631\u0627\u062c\u0639: \u0623\u062d\u0645\u062f \u0639\u0644\u064a (2021). \u062f\u0631\u0627\u0633\u0629 \u0639\u0644\u0645\u064a\u0629 \u0631\u0642\u0645 42.",
+            "Mixed \u0393\u03bd\u03ce\u03c3\u03b5\u03b9\u03c2 \u53c2\u8003\u6587\u732e \ucc38\uace0\ubb38\ud5cc \U0001f4da [99] 10.1234/test-2025\r\nNext line!",
+        ]
+        for text in samples:
+            self.assertEqual(
+                _estimate_body_tokens(text),
+                _ref_estimate(text),
+                msg=f"Mismatch on sample: {text!r}",
+            )
+
+    def test_build_sliding_windows_with_text_parity_and_batch_tokenizer(self) -> None:
+        self.assertEqual(build_sliding_windows_with_text([]), ([], []))
+
+        short_blocks = [
+            VisualBlock(i, 0, (0.0, float(i * 10), 400.0, float(i * 10 + 8)), f"Short block {i}.")
+            for i in range(6)
+        ]
+        s_wins, s_texts = build_sliding_windows_with_text(short_blocks, max_window_tokens=14500)
+        self.assertEqual(s_wins, build_sliding_windows(short_blocks, max_window_tokens=14500))
+        self.assertEqual(s_texts, [format_numbered_blocks(w) for w in s_wins])
+
+        long_blocks = [
+            VisualBlock(
+                i,
+                i // 5,
+                (0.0, 0.0, 500.0, 20.0),
+                f"[{i}] Author{i}, A. (2022). Extended bibliography record number {i} with doi 10.1000/r.{i}.",
+            )
+            for i in range(60)
+        ]
+        m_wins, m_texts = build_sliding_windows_with_text(
+            long_blocks,
+            max_window_tokens=600,
+            overlap_blocks=5,
+        )
+        self.assertGreater(len(m_wins), 1)
+        self.assertEqual(m_wins, build_sliding_windows(long_blocks, max_window_tokens=600, overlap_blocks=5))
+        self.assertEqual(m_texts, [format_numbered_blocks(w) for w in m_wins])
+
+        class _BatchTokenizer:
+            def __init__(self) -> None:
+                self.batch_calls: list[int] = []
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return list(range(max(1, len(text) // 2)))
+
+            def __call__(
+                self,
+                texts: list[str],
+                *,
+                add_special_tokens: bool = False,
+                return_attention_mask: bool = False,
+            ) -> dict[str, list[list[int]]]:
+                self.batch_calls.append(len(texts))
+                return {"input_ids": [self.encode(t) for t in texts]}
+
+        tok = _BatchTokenizer()
+        tok_wins, tok_texts = build_sliding_windows_with_text(
+            long_blocks,
+            max_window_tokens=600,
+            overlap_blocks=5,
+            tokenizer=tok,
+        )
+        self.assertEqual(tok.batch_calls, [len(long_blocks)])
+        self.assertGreater(len(tok_wins), 1)
+        self.assertEqual(tok_texts, [format_numbered_blocks(w) for w in tok_wins])
+
+        class _BrokenCallableTokenizer:
+            def encode(self, text: str) -> list[int]:
+                return list(range(max(1, len(text) // 2)))
+
+            def __call__(self, *args: Any, **kwargs: Any) -> Any:
+                raise TypeError("batch call unsupported")
+
+        fb_wins, fb_texts = build_sliding_windows_with_text(
+            long_blocks,
+            max_window_tokens=600,
+            overlap_blocks=5,
+            tokenizer=_BrokenCallableTokenizer(),
+        )
+        self.assertEqual(fb_wins, tok_wins)
+        self.assertEqual(fb_texts, tok_texts)
 
 
 class TestBlockMergingAndPresplitting(unittest.TestCase):
@@ -351,6 +480,12 @@ class TestBlockMergingAndPresplitting(unittest.TestCase):
         blocks4 = extract_back_matter_blocks(pdf4_bytes, back_fraction=0.5)
         self.assertEqual([b.page for b in blocks4], [2, 3])
         self.assertEqual([b.index for b in blocks4], [0, 1])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_file = Path(tmpdir) / "task.pdf"
+            pdf_file.write_bytes(pdf4_bytes)
+            task_blocks = _extract_back_matter_task((str(pdf_file), 0.5))
+            self.assertEqual(task_blocks, blocks4)
 
 
 if __name__ == "__main__":

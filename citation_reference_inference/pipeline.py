@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+import copy
+from dataclasses import dataclass, field
+from enum import Enum
 import logging
+import multiprocessing as mp
+import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Iterable, Iterator, Sequence
 
@@ -15,22 +21,21 @@ from .gpu import (
     get_physical_gpu_ids,
     recommend_pipeline_gpu_split,
 )
-from .offline import DataParallelOfflineEngine, GenerationOutput
+from .offline import DataParallelOfflineEngine, GenerationOutput, get_cached_parse
 from .pdf_blocks import (
     VisualBlock,
-    build_sliding_windows,
+    _extract_back_matter_task,
+    build_sliding_windows_with_text,
     extract_back_matter_blocks,
     extract_reference_strings_from_blocks,
-    format_numbered_blocks,
     presplit_merged_reference,
     stitch_window_segmentations,
 )
 from .prompts import (
     CITATION_SYSTEM_PROMPT,
-    format_qwen3_chat_prompt,
+    _is_valid_citation_dict,
+    format_qwen3_chat_prompts_batch,
     get_segmentation_system_prompt,
-    parse_citation_json,
-    parse_segmentation_json,
 )
 from .server import (
     OpenAIVLLMClient,
@@ -48,6 +53,25 @@ from .storage import (
 )
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_EXTRACT_BACK_MATTER = extract_back_matter_blocks
+
+
+class _PipelineMode(Enum):
+    INJECTED_OR_EXTERNAL = "injected_or_external"
+    SINGLE_GPU_CO_RESIDENT = "single_gpu_co_resident"
+    SPLIT_GPU_PIPELINE = "split_gpu_pipeline"
+    SINGLE_GPU_TWO_PHASE = "single_gpu_two_phase"
+
+
+def _clone_parsed_citation(parsed: dict[str, Any]) -> dict[str, Any]:
+    if _is_valid_citation_dict(parsed):
+        authors = parsed["authors"]
+        return {
+            **parsed,
+            "authors": [dict(a) for a in authors],
+        }
+    return copy.deepcopy(parsed)
 
 
 @dataclass
@@ -69,7 +93,21 @@ class SegmentationResult:
     elapsed_s: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "doc_id": self.doc_id,
+            "source_path": self.source_path,
+            "num_blocks": self.num_blocks,
+            "num_windows": self.num_windows,
+            "start": self.start,
+            "end": self.end,
+            "ref_starts": list(self.ref_starts),
+            "references": [dict(ref) for ref in self.references],
+            "valid_json": self.valid_json,
+            "retried_guided": self.retried_guided,
+            "raw_outputs": list(self.raw_outputs),
+            "errors": list(self.errors),
+            "elapsed_s": self.elapsed_s,
+        }
 
 
 @dataclass
@@ -92,7 +130,22 @@ class ParsedCitationResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "citation_id": self.citation_id,
+            "raw_citation": self.raw_citation,
+            "parsed": _clone_parsed_citation(self.parsed) if self.parsed is not None else None,
+            "raw_output": self.raw_output,
+            "valid_json": self.valid_json,
+            "schema_valid": self.schema_valid,
+            "retried_guided": self.retried_guided,
+            "finish_reason": self.finish_reason,
+            "output_tokens": self.output_tokens,
+            "errors": list(self.errors),
+            "doc_id": self.doc_id,
+            "ref_index": self.ref_index,
+            "split_subindex": self.split_subindex,
+            "metadata": dict(self.metadata),
+        }
 
 
 @dataclass
@@ -113,13 +166,144 @@ class DocumentPipelineResult:
         }
 
 
-def _load_tokenizer_optional(model_id: str) -> Any | None:
-    try:
-        from transformers import AutoTokenizer  # type: ignore
+class DocCompletionStream:
+    """Track per-doc expected citation counts and emit completed docs in monotonic order."""
 
-        return AutoTokenizer.from_pretrained(model_id)
-    except Exception:
+    def __init__(
+        self,
+        seg_results: Sequence[SegmentationResult],
+        expanded_cit_inputs: Sequence[tuple[CitationInput, int | None]],
+    ) -> None:
+        self._seg_results: list[SegmentationResult | None] = list(seg_results)
+        self._remaining: list[int] = [0] * len(seg_results)
+        self._collected: list[list[ParsedCitationResult]] = [[] for _ in seg_results]
+        self._next_emit: int = 0
+        self._first_ordinal: dict[str, int] = {}
+        for idx, seg in enumerate(seg_results):
+            self._first_ordinal.setdefault(seg.doc_id, idx)
+        for item, _sub in expanded_cit_inputs:
+            ordinal = self._resolve_ordinal(item.metadata, item.metadata.get("doc_id"))
+            if ordinal is not None:
+                self._remaining[ordinal] += 1
+
+    def _resolve_ordinal(self, metadata: dict[str, Any], doc_id: Any) -> int | None:
+        ordinal = metadata.get("_doc_ordinal")
+        if isinstance(ordinal, int) and not isinstance(ordinal, bool):
+            if 0 <= ordinal < len(self._seg_results):
+                seg = self._seg_results[ordinal]
+                if seg is not None and (doc_id is None or seg.doc_id == str(doc_id)):
+                    return ordinal
+        if doc_id is not None:
+            return self._first_ordinal.get(str(doc_id))
         return None
+
+    def drain_ready(self) -> list[DocumentPipelineResult]:
+        emitted: list[DocumentPipelineResult] = []
+        n = len(self._seg_results)
+        while self._next_emit < n and self._remaining[self._next_emit] == 0:
+            idx = self._next_emit
+            seg = self._seg_results[idx]
+            if seg is None:
+                self._next_emit += 1
+                continue
+            cits = self._collected[idx]
+            self._seg_results[idx] = None
+            self._collected[idx] = []
+            emitted.append(
+                DocumentPipelineResult(
+                    doc_id=seg.doc_id,
+                    source_path=seg.source_path,
+                    segmentation=seg,
+                    citations=cits,
+                )
+            )
+            self._next_emit += 1
+        return emitted
+
+    def absorb_batch(
+        self,
+        parsed_batch: Sequence[ParsedCitationResult],
+    ) -> list[DocumentPipelineResult]:
+        for parsed in parsed_batch:
+            ordinal = self._resolve_ordinal(parsed.metadata, parsed.doc_id)
+            if ordinal is None:
+                continue
+            self._collected[ordinal].append(parsed)
+            if self._remaining[ordinal] > 0:
+                self._remaining[ordinal] -= 1
+        return self.drain_ready()
+
+
+def _resolve_pdf_workers(cfg: PipelineConfig) -> int:
+    if cfg.execution.pdf_workers is not None:
+        return cfg.execution.pdf_workers
+    return min(16, max(1, (os.cpu_count() or 1) - 1))
+
+
+def _create_stage0_pool(
+    docs: Sequence[DocumentInput],
+    cfg: PipelineConfig,
+) -> ProcessPoolExecutor | None:
+    if extract_back_matter_blocks is not _DEFAULT_EXTRACT_BACK_MATTER:
+        return None
+    pdf_workers = _resolve_pdf_workers(cfg)
+    if pdf_workers <= 1:
+        return None
+    pdf_count = sum(1 for doc in docs if doc.blocks is None and doc.pdf_path is not None)
+    if pdf_count < 4:
+        return None
+    return ProcessPoolExecutor(
+        max_workers=min(pdf_workers, pdf_count),
+        mp_context=mp.get_context("spawn"),
+    )
+
+
+def _submit_stage0_chunk(
+    docs: Sequence[DocumentInput],
+    back_fraction: float,
+    pool: ProcessPoolExecutor,
+) -> list[list[VisualBlock] | Future[list[VisualBlock]]]:
+    handles: list[list[VisualBlock] | Future[list[VisualBlock]]] = []
+    for doc in docs:
+        if doc.blocks is not None:
+            handles.append(list(doc.blocks))
+        elif doc.pdf_path is not None:
+            handles.append(
+                pool.submit(_extract_back_matter_task, (str(doc.pdf_path), back_fraction))
+            )
+        else:
+            handles.append([])
+    return handles
+
+
+def _resolve_stage0_chunk(
+    handles: Sequence[list[VisualBlock] | Future[list[VisualBlock]]],
+) -> list[list[VisualBlock]]:
+    return [h.result() if isinstance(h, Future) else h for h in handles]
+
+
+def _close_stage0_pool(pool: ProcessPoolExecutor | None, *, wait: bool = True) -> None:
+    if pool is None:
+        return
+    try:
+        pool.shutdown(wait=wait, cancel_futures=True)
+    except Exception:
+        pass
+
+
+def _select_pipeline_mode(
+    *,
+    both_auto_local: bool,
+    num_gpu_ids: int,
+    dual_resident: bool,
+) -> _PipelineMode:
+    if not both_auto_local:
+        return _PipelineMode.INJECTED_OR_EXTERNAL
+    if num_gpu_ids >= 2:
+        return _PipelineMode.SPLIT_GPU_PIPELINE
+    if dual_resident:
+        return _PipelineMode.SINGLE_GPU_CO_RESIDENT
+    return _PipelineMode.SINGLE_GPU_TWO_PHASE
 
 
 def _run_stage_generation(
@@ -135,9 +319,42 @@ def _run_stage_generation(
     if not user_inputs:
         return []
 
+    active_inputs: Sequence[str] = user_inputs
+    active_block_counts: Sequence[int | None] | None = block_counts
+    index_map: list[int] | None = None
+
+    if stage_cfg.temperature == 0.0 and len(user_inputs) > 1:
+        unique_inputs: list[str] = []
+        unique_block_counts: list[int | None] | None = [] if block_counts is not None else None
+        seen: dict[Any, int] = {}
+        mapped: list[int] = []
+        if block_counts is not None:
+            for text, bc in zip(user_inputs, block_counts):
+                key: Any = (text, bc)
+                u_idx = seen.get(key)
+                if u_idx is None:
+                    u_idx = len(unique_inputs)
+                    seen[key] = u_idx
+                    unique_inputs.append(text)
+                    assert unique_block_counts is not None
+                    unique_block_counts.append(bc)
+                mapped.append(u_idx)
+        else:
+            for text in user_inputs:
+                u_idx = seen.get(text)
+                if u_idx is None:
+                    u_idx = len(unique_inputs)
+                    seen[text] = u_idx
+                    unique_inputs.append(text)
+                mapped.append(u_idx)
+        if len(unique_inputs) < len(user_inputs):
+            active_inputs = unique_inputs
+            active_block_counts = unique_block_counts
+            index_map = mapped
+
     if hasattr(engine, "generate_batch_with_retry"):
-        pairs = [(system_prompt, u) for u in user_inputs]
-        return engine.generate_batch_with_retry(
+        pairs = [(system_prompt, u) for u in active_inputs]
+        outputs = engine.generate_batch_with_retry(
             pairs,
             task=stage_cfg.stage,
             first_pass_max_tokens=stage_cfg.first_pass_max_tokens,
@@ -145,21 +362,38 @@ def _run_stage_generation(
             temperature=stage_cfg.temperature,
             selective_guided_retry=selective_guided_retry,
             length_sort=stage_cfg.length_sort,
-            block_counts=block_counts,
+            block_counts=active_block_counts,
+        )
+    elif tokenizer is None and hasattr(engine, "generate_chat_with_retry"):
+        outputs = engine.generate_chat_with_retry(
+            system_prompt,
+            active_inputs,
+            task=stage_cfg.stage,
+            first_pass_max_tokens=stage_cfg.first_pass_max_tokens,
+            retry_max_tokens=stage_cfg.retry_max_tokens,
+            selective_guided_retry=selective_guided_retry,
+            length_sort=stage_cfg.length_sort,
+            block_counts=active_block_counts,
+        )
+    else:
+        prompts = format_qwen3_chat_prompts_batch(
+            system_prompt,
+            active_inputs,
+            tokenizer=tokenizer,
+        )
+        outputs = engine.generate_with_retry(
+            prompts,
+            task=stage_cfg.stage,
+            first_pass_max_tokens=stage_cfg.first_pass_max_tokens,
+            retry_max_tokens=stage_cfg.retry_max_tokens,
+            selective_guided_retry=selective_guided_retry,
+            length_sort=stage_cfg.length_sort,
+            block_counts=active_block_counts,
         )
 
-    prompts = [
-        format_qwen3_chat_prompt(system_prompt, u, tokenizer=tokenizer) for u in user_inputs
-    ]
-    return engine.generate_with_retry(
-        prompts,
-        task=stage_cfg.stage,
-        first_pass_max_tokens=stage_cfg.first_pass_max_tokens,
-        retry_max_tokens=stage_cfg.retry_max_tokens,
-        selective_guided_retry=selective_guided_retry,
-        length_sort=stage_cfg.length_sort,
-        block_counts=block_counts,
-    )
+    if index_map is not None:
+        return [outputs[i] for i in index_map]
+    return outputs
 
 
 def _create_stage_runner(
@@ -229,6 +463,7 @@ def _segment_document_chunk(
     cfg: PipelineConfig,
     *,
     tokenizer: Any | None = None,
+    preextracted_blocks: Sequence[list[VisualBlock]] | None = None,
 ) -> list[SegmentationResult]:
     t0 = time.perf_counter()
     seg_cfg = cfg.segmentation
@@ -247,7 +482,9 @@ def _segment_document_chunk(
     )
 
     for doc_idx, doc in enumerate(docs):
-        if doc.blocks is not None:
+        if preextracted_blocks is not None:
+            blocks = preextracted_blocks[doc_idx]
+        elif doc.blocks is not None:
             blocks = list(doc.blocks)
         elif doc.pdf_path is not None:
             blocks = extract_back_matter_blocks(doc.pdf_path, back_fraction=seg_cfg.back_fraction)
@@ -255,15 +492,15 @@ def _segment_document_chunk(
             blocks = []
         doc_blocks_list.append(blocks)
 
-        windows = build_sliding_windows(
+        windows, window_texts = build_sliding_windows_with_text(
             blocks,
             max_window_tokens=effective_max_tokens,
             overlap_blocks=mit.sliding_window_overlap_blocks,
             tokenizer=tokenizer,
         )
         doc_windows_list.append(windows)
-        for win_idx, win in enumerate(windows):
-            flat_user_inputs.append(format_numbered_blocks(win))
+        for win_idx, (win, win_text) in enumerate(zip(windows, window_texts)):
+            flat_user_inputs.append(win_text)
             flat_block_counts.append(len(win))
             flat_map.append((doc_idx, win_idx))
 
@@ -318,7 +555,11 @@ def _segment_document_chunk(
         for win, out in zip(windows, win_outs):
             raw_texts.append(out.text)
             any_retried = any_retried or out.retried_guided
-            parsed, is_valid, errs = parse_segmentation_json(out.text, num_blocks=len(win))
+            parsed, is_valid, errs = get_cached_parse(
+                out,
+                task="segmentation",
+                num_blocks=len(win),
+            )
             if parsed is None or not is_valid:
                 all_valid = False
                 all_errors.extend(errs)
@@ -416,7 +657,8 @@ def _parse_citation_batch(
 
     results: list[ParsedCitationResult] = []
     for (item, sub_idx), out in zip(citations, gen_outputs):
-        parsed, schema_ok, errors = parse_citation_json(out.text)
+        parsed_raw, schema_ok, errors = get_cached_parse(out, task="citation")
+        parsed = _clone_parsed_citation(parsed_raw) if parsed_raw is not None else None
         doc_id = item.metadata.get("doc_id")
         ref_index = item.metadata.get("ref_index")
         results.append(
@@ -430,7 +672,7 @@ def _parse_citation_batch(
                 retried_guided=out.retried_guided,
                 finish_reason=out.finish_reason,
                 output_tokens=out.output_tokens,
-                errors=errors,
+                errors=list(errors),
                 doc_id=str(doc_id) if doc_id is not None else None,
                 ref_index=int(ref_index) if ref_index is not None else None,
                 split_subindex=sub_idx,
@@ -504,32 +746,48 @@ def segment_references(
     runner = engine
     proc = None
     owns_runner = runner is None
-    if owns_runner:
-        resolved_base_url = base_url or cfg.execution.seg_base_url
-        needs_local_gpu = cfg.execution.backend == "offline" or (
-            cfg.execution.backend == "server" and not resolved_base_url
-        )
-        gpus = detect_gpus() if needs_local_gpu else []
-        gpu_ids = get_physical_gpu_ids(gpus=gpus) if needs_local_gpu else None
-        runner, proc = _create_stage_runner(
-            cfg.segmentation,
-            cfg,
-            base_url=resolved_base_url,
-            gpu_ids=gpu_ids,
-            gpus=gpus,
-            default_port=8100,
-        )
-
-    tok = tokenizer
-    if tok is None and cfg.execution.backend == "offline" and owns_runner:
-        tok = _load_tokenizer_optional(cfg.segmentation.model_id)
-
     all_results: list[SegmentationResult] = []
     chunk_size = cfg.execution.pdf_chunk_size
+    chunks = [pending_docs[lo : lo + chunk_size] for lo in range(0, len(pending_docs), chunk_size)]
+    pdf_pool = _create_stage0_pool(pending_docs, cfg)
+    completed_normally = False
+
     try:
-        for lo in range(0, len(pending_docs), chunk_size):
-            chunk = pending_docs[lo : lo + chunk_size]
-            chunk_results = _segment_document_chunk(chunk, runner, cfg, tokenizer=tok)
+        curr_handles = (
+            _submit_stage0_chunk(chunks[0], cfg.segmentation.back_fraction, pdf_pool)
+            if pdf_pool is not None
+            else None
+        )
+        if owns_runner:
+            resolved_base_url = base_url or cfg.execution.seg_base_url
+            needs_local_gpu = cfg.execution.backend == "offline" or (
+                cfg.execution.backend == "server" and not resolved_base_url
+            )
+            gpus = detect_gpus() if needs_local_gpu else []
+            gpu_ids = get_physical_gpu_ids(gpus=gpus) if needs_local_gpu else None
+            runner, proc = _create_stage_runner(
+                cfg.segmentation,
+                cfg,
+                base_url=resolved_base_url,
+                gpu_ids=gpu_ids,
+                gpus=gpus,
+                default_port=8100,
+            )
+
+        for chunk_idx, chunk in enumerate(chunks):
+            pre_blocks = _resolve_stage0_chunk(curr_handles) if curr_handles is not None else None
+            curr_handles = (
+                _submit_stage0_chunk(chunks[chunk_idx + 1], cfg.segmentation.back_fraction, pdf_pool)
+                if (pdf_pool is not None and chunk_idx + 1 < len(chunks))
+                else None
+            )
+            chunk_results = _segment_document_chunk(
+                chunk,
+                runner,
+                cfg,
+                tokenizer=tokenizer,
+                preextracted_blocks=pre_blocks,
+            )
             stats["num_docs"] += len(chunk_results)
             stats["total_references"] += sum(len(r.references) for r in chunk_results)
             if stats_out is not None:
@@ -539,11 +797,15 @@ def segment_references(
             if ckpt is not None:
                 for res in chunk_results:
                     ckpt.add_record(res.doc_id, res.to_dict())
+        completed_normally = True
     finally:
-        if ckpt is not None:
-            ckpt.flush()
-        if owns_runner:
-            _close_stage_runner(runner, proc)
+        try:
+            if ckpt is not None:
+                ckpt.flush()
+        finally:
+            if owns_runner and runner is not None:
+                _close_stage_runner(runner, proc)
+            _close_stage0_pool(pdf_pool, wait=completed_normally)
 
     return all_results
 
@@ -609,7 +871,7 @@ def parse_citations(
     runner_ready = runner is not None
 
     def _ensure_runner() -> None:
-        nonlocal runner, proc, tok, runner_ready
+        nonlocal runner, proc, runner_ready
         if runner_ready:
             return
         resolved_base_url = base_url or cfg.execution.parse_base_url
@@ -626,8 +888,6 @@ def parse_citations(
             gpus=gpus,
             default_port=8101,
         )
-        if tok is None and cfg.execution.backend == "offline":
-            tok = _load_tokenizer_optional(cfg.citation.model_id)
         runner_ready = True
 
     all_results: list[ParsedCitationResult] = []
@@ -766,6 +1026,7 @@ def run_pipeline(
     seg_model_id: str | None = None,
     citation_model_id: str | None = None,
     pdf_chunk_size: int | None = None,
+    super_chunk_docs: int | None = None,
     shard_size: int | None = None,
     batch_size: int | None = None,
     dual_resident: bool | None = None,
@@ -791,6 +1052,7 @@ def run_pipeline(
         seg_model_id=seg_model_id,
         citation_model_id=citation_model_id,
         pdf_chunk_size=pdf_chunk_size,
+        super_chunk_docs=super_chunk_docs,
         shard_size=shard_size,
         batch_size=batch_size,
         dual_resident=dual_resident,
@@ -830,7 +1092,6 @@ def run_pipeline(
     chunk_size = cfg.execution.pdf_chunk_size
     all_doc_results: list[DocumentPipelineResult] = []
 
-    both_injected = seg_engine is not None and parse_engine is not None
     seg_auto_local = seg_engine is None and (
         cfg.execution.backend == "offline" or not cfg.execution.seg_base_url
     )
@@ -846,12 +1107,10 @@ def run_pipeline(
         gpus = detect_gpus()
         gpu_ids = get_physical_gpu_ids(gpus=gpus)
 
-    use_split_gpu_pools = both_auto_local and len(gpu_ids) >= 2
-    keep_both_warm = (
-        both_injected
-        or not both_auto_local
-        or use_split_gpu_pools
-        or cfg.execution.dual_resident
+    mode = _select_pipeline_mode(
+        both_auto_local=both_auto_local,
+        num_gpu_ids=len(gpu_ids),
+        dual_resident=cfg.execution.dual_resident,
     )
 
     active_seg = seg_engine
@@ -860,6 +1119,10 @@ def run_pipeline(
     parse_proc = None
     owns_seg = False
     owns_parse = False
+    s1_executor: ThreadPoolExecutor | None = None
+    s1_cancel = threading.Event()
+    pdf_pool = _create_stage0_pool(pending_docs, cfg)
+    completed_normally = False
 
     def _record_doc_results(doc_results: list[DocumentPipelineResult]) -> None:
         stats["num_docs"] += len(doc_results)
@@ -877,29 +1140,168 @@ def run_pipeline(
                     weight=max(1, len(dres.citations)),
                 )
 
+    def _run_sequential_chunks(
+        chunks: Sequence[Sequence[DocumentInput]],
+        initial_s0_handles: list[list[VisualBlock] | Future[list[VisualBlock]]] | None,
+    ) -> None:
+        curr_handles = initial_s0_handles
+        for idx, chunk in enumerate(chunks):
+            pre_blocks = _resolve_stage0_chunk(curr_handles) if curr_handles is not None else None
+            curr_handles = (
+                _submit_stage0_chunk(chunks[idx + 1], cfg.segmentation.back_fraction, pdf_pool)
+                if (pdf_pool is not None and idx + 1 < len(chunks))
+                else None
+            )
+            seg_results = _segment_document_chunk(
+                chunk,
+                active_seg,
+                cfg,
+                tokenizer=seg_tokenizer,
+                preextracted_blocks=pre_blocks,
+            )
+            cit_inputs = _expand_presplit_citations(
+                _build_citation_inputs_from_seg(seg_results),
+                cfg.mitigations.presplit_merged_refs,
+            )
+            parsed_results = _parse_citation_inputs_batched(
+                cit_inputs,
+                active_parse,
+                cfg,
+                tokenizer=parse_tokenizer,
+            )
+            doc_results = _assemble_doc_results(seg_results, parsed_results)
+            _record_doc_results(doc_results)
+
     try:
-        if keep_both_warm:
-            seg_gpu_ids: Sequence[int | str] | None = None
-            parse_gpu_ids: Sequence[int | str] | None = None
-            seg_gpus: Sequence[GPUInfo] | None = gpus if seg_auto_local else []
-            parse_gpus: Sequence[GPUInfo] | None = gpus if parse_auto_local else []
-            if use_split_gpu_pools:
-                seg_idxs, _parse_idxs = recommend_pipeline_gpu_split(len(gpu_ids), gpus or None)
-                seg_n = len(seg_idxs)
-                seg_gpu_ids = gpu_ids[:seg_n]
-                parse_gpu_ids = gpu_ids[seg_n:]
-                if gpus:
-                    seg_gpus = gpus[:seg_n]
-                    parse_gpus = gpus[seg_n:]
+        if mode is _PipelineMode.SINGLE_GPU_TWO_PHASE:
+            single_gpu_ids = gpu_ids[:1] if gpu_ids else [0]
+            single_gpus = gpus[:1] if gpus else []
+            super_size = max(chunk_size, cfg.execution.super_chunk_docs)
+            batch_limit = cfg.execution.batch_size
+
+            for s_lo in range(0, len(pending_docs), super_size):
+                super_docs = pending_docs[s_lo : s_lo + super_size]
+                sub_chunks = [
+                    super_docs[c_lo : c_lo + chunk_size]
+                    for c_lo in range(0, len(super_docs), chunk_size)
+                ]
+
+                curr_handles = (
+                    _submit_stage0_chunk(sub_chunks[0], cfg.segmentation.back_fraction, pdf_pool)
+                    if pdf_pool is not None
+                    else None
+                )
+                local_seg, local_seg_proc = _create_stage_runner(
+                    cfg.segmentation,
+                    cfg,
+                    base_url=cfg.execution.seg_base_url,
+                    gpu_ids=single_gpu_ids,
+                    gpus=single_gpus,
+                    default_port=8100,
+                )
+                super_seg_results: list[SegmentationResult] = []
+                try:
+                    for c_idx, chunk in enumerate(sub_chunks):
+                        pre_blocks = (
+                            _resolve_stage0_chunk(curr_handles)
+                            if curr_handles is not None
+                            else None
+                        )
+                        curr_handles = (
+                            _submit_stage0_chunk(
+                                sub_chunks[c_idx + 1],
+                                cfg.segmentation.back_fraction,
+                                pdf_pool,
+                            )
+                            if (pdf_pool is not None and c_idx + 1 < len(sub_chunks))
+                            else None
+                        )
+                        super_seg_results.extend(
+                            _segment_document_chunk(
+                                chunk,
+                                local_seg,
+                                cfg,
+                                tokenizer=seg_tokenizer,
+                                preextracted_blocks=pre_blocks,
+                            )
+                        )
+                finally:
+                    _close_stage_runner(local_seg, local_seg_proc)
+
+                expanded_cits = _expand_presplit_citations(
+                    _build_citation_inputs_from_seg(super_seg_results),
+                    cfg.mitigations.presplit_merged_refs,
+                )
+                stream = DocCompletionStream(super_seg_results, expanded_cits)
+                if not expanded_cits:
+                    ready_docs = stream.drain_ready()
+                    if ready_docs:
+                        _record_doc_results(ready_docs)
+                    continue
+
+                local_parse, local_parse_proc = _create_stage_runner(
+                    cfg.citation,
+                    cfg,
+                    base_url=cfg.execution.parse_base_url,
+                    gpu_ids=single_gpu_ids,
+                    gpus=single_gpus,
+                    default_port=8101,
+                )
+                try:
+                    for lo_c in range(0, len(expanded_cits), batch_limit):
+                        parsed_batch = _parse_citation_batch(
+                            expanded_cits[lo_c : lo_c + batch_limit],
+                            local_parse,
+                            cfg,
+                            tokenizer=parse_tokenizer,
+                        )
+                        ready_docs = stream.absorb_batch(parsed_batch)
+                        if ready_docs:
+                            _record_doc_results(ready_docs)
+                    remaining_docs = stream.drain_ready()
+                    if remaining_docs:
+                        _record_doc_results(remaining_docs)
+                finally:
+                    _close_stage_runner(local_parse, local_parse_proc)
+
+        elif mode is _PipelineMode.SPLIT_GPU_PIPELINE:
+            chunks = [
+                pending_docs[lo : lo + chunk_size]
+                for lo in range(0, len(pending_docs), chunk_size)
+            ]
+            seg_idxs, _parse_idxs = recommend_pipeline_gpu_split(len(gpu_ids), gpus or None)
+            seg_n = len(seg_idxs)
+            seg_gpu_ids: Sequence[int | str] = gpu_ids[:seg_n]
+            parse_gpu_ids: Sequence[int | str] = gpu_ids[seg_n:]
+            seg_gpus: Sequence[GPUInfo] = gpus[:seg_n] if gpus else []
+            parse_gpus: Sequence[GPUInfo] = gpus[seg_n:] if gpus else []
+
+            curr_s0_handles = (
+                _submit_stage0_chunk(chunks[0], cfg.segmentation.back_fraction, pdf_pool)
+                if pdf_pool is not None
+                else None
+            )
+
+            if cfg.execution.backend == "offline":
+                active_seg = DataParallelOfflineEngine(
+                    cfg.segmentation,
+                    gpu_ids=seg_gpu_ids,
+                    gpus=seg_gpus,
+                    force_spawn=True,
+                    wait_until_ready=False,
+                )
+                owns_seg = True
+                active_parse = DataParallelOfflineEngine(
+                    cfg.citation,
+                    gpu_ids=parse_gpu_ids,
+                    gpus=parse_gpus,
+                    force_spawn=True,
+                    wait_until_ready=False,
+                )
+                owns_parse = True
+                active_seg.wait_ready()
+                active_parse.wait_ready()
             else:
-                if seg_auto_local:
-                    seg_gpu_ids = gpu_ids or [0]
-                if parse_auto_local:
-                    parse_gpu_ids = gpu_ids or [0]
-
-            co_resident = cfg.execution.dual_resident and both_auto_local and not use_split_gpu_pools
-
-            if active_seg is None:
                 active_seg, seg_proc = _create_stage_runner(
                     cfg.segmentation,
                     cfg,
@@ -907,10 +1309,8 @@ def run_pipeline(
                     gpu_ids=seg_gpu_ids,
                     gpus=seg_gpus,
                     default_port=8100,
-                    dual_resident=co_resident,
                 )
                 owns_seg = True
-            if active_parse is None:
                 active_parse, parse_proc = _create_stage_runner(
                     cfg.citation,
                     cfg,
@@ -918,111 +1318,154 @@ def run_pipeline(
                     gpu_ids=parse_gpu_ids,
                     gpus=parse_gpus,
                     default_port=8101,
-                    dual_resident=co_resident,
                 )
                 owns_parse = True
 
-            s_tok = seg_tokenizer or (
-                _load_tokenizer_optional(cfg.segmentation.model_id)
-                if owns_seg and cfg.execution.backend == "offline"
-                else None
-            )
-            p_tok = parse_tokenizer or (
-                _load_tokenizer_optional(cfg.citation.model_id)
-                if owns_parse and cfg.execution.backend == "offline"
-                else None
-            )
-
-            for lo in range(0, len(pending_docs), chunk_size):
-                chunk = pending_docs[lo : lo + chunk_size]
-                seg_results = _segment_document_chunk(chunk, active_seg, cfg, tokenizer=s_tok)
-                cit_inputs = _expand_presplit_citations(
-                    _build_citation_inputs_from_seg(seg_results),
-                    cfg.mitigations.presplit_merged_refs,
-                )
-                parsed_results = _parse_citation_inputs_batched(
-                    cit_inputs,
-                    active_parse,
-                    cfg,
-                    tokenizer=p_tok,
-                )
-                doc_results = _assemble_doc_results(seg_results, parsed_results)
-                _record_doc_results(doc_results)
-        else:
-            # Single-GPU time-sliced mode (offline or auto-launched server):
-            # free Stage 1 VRAM cleanly before starting Stage 2 for each chunk.
-            single_gpu_ids = gpu_ids[:1] if gpu_ids else [0]
-            single_gpus = gpus[:1] if gpus else []
-            for lo in range(0, len(pending_docs), chunk_size):
-                chunk = pending_docs[lo : lo + chunk_size]
-
-                local_seg = active_seg
-                local_seg_proc = None
-                created_seg = local_seg is None
-                if created_seg:
-                    local_seg, local_seg_proc = _create_stage_runner(
-                        cfg.segmentation,
-                        cfg,
-                        base_url=cfg.execution.seg_base_url,
-                        gpu_ids=single_gpu_ids if seg_auto_local else None,
-                        gpus=single_gpus if seg_auto_local else [],
-                        default_port=8100,
+            if len(chunks) == 1:
+                _run_sequential_chunks(chunks, curr_s0_handles)
+            else:
+                def _run_s1_for_chunk(
+                    chunk_docs: Sequence[DocumentInput],
+                    s0_handles: Sequence[list[VisualBlock] | Future[list[VisualBlock]]] | None,
+                ) -> list[SegmentationResult]:
+                    if s1_cancel.is_set():
+                        return []
+                    pre_blocks = (
+                        _resolve_stage0_chunk(s0_handles) if s0_handles is not None else None
                     )
-                s_tok = seg_tokenizer or (
-                    _load_tokenizer_optional(cfg.segmentation.model_id)
-                    if created_seg and cfg.execution.backend == "offline"
+                    if s1_cancel.is_set():
+                        return []
+                    return _segment_document_chunk(
+                        chunk_docs,
+                        active_seg,
+                        cfg,
+                        tokenizer=seg_tokenizer,
+                        preextracted_blocks=pre_blocks,
+                    )
+
+                s1_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage1-seg")
+                s1_future: Future[list[SegmentationResult]] = s1_executor.submit(
+                    _run_s1_for_chunk,
+                    chunks[0],
+                    curr_s0_handles,
+                )
+                next_s0_handles = (
+                    _submit_stage0_chunk(chunks[1], cfg.segmentation.back_fraction, pdf_pool)
+                    if pdf_pool is not None
                     else None
                 )
-                try:
-                    seg_results = _segment_document_chunk(chunk, local_seg, cfg, tokenizer=s_tok)
-                finally:
-                    if created_seg:
-                        _close_stage_runner(local_seg, local_seg_proc)
 
-                cit_inputs = _expand_presplit_citations(
-                    _build_citation_inputs_from_seg(seg_results),
-                    cfg.mitigations.presplit_merged_refs,
-                )
-                if cit_inputs:
-                    local_parse = active_parse
-                    local_parse_proc = None
-                    created_parse = local_parse is None
-                    if created_parse:
-                        local_parse, local_parse_proc = _create_stage_runner(
-                            cfg.citation,
-                            cfg,
-                            base_url=cfg.execution.parse_base_url,
-                            gpu_ids=single_gpu_ids if parse_auto_local else None,
-                            gpus=single_gpus if parse_auto_local else [],
-                            default_port=8101,
+                for idx in range(len(chunks)):
+                    seg_results = s1_future.result()
+                    if idx + 1 < len(chunks):
+                        s1_future = s1_executor.submit(
+                            _run_s1_for_chunk,
+                            chunks[idx + 1],
+                            next_s0_handles,
                         )
-                    p_tok = parse_tokenizer or (
-                        _load_tokenizer_optional(cfg.citation.model_id)
-                        if created_parse and cfg.execution.backend == "offline"
-                        else None
+                        next_s0_handles = (
+                            _submit_stage0_chunk(
+                                chunks[idx + 2],
+                                cfg.segmentation.back_fraction,
+                                pdf_pool,
+                            )
+                            if (pdf_pool is not None and idx + 2 < len(chunks))
+                            else None
+                        )
+
+                    cit_inputs = _expand_presplit_citations(
+                        _build_citation_inputs_from_seg(seg_results),
+                        cfg.mitigations.presplit_merged_refs,
                     )
-                    try:
-                        parsed_results = _parse_citation_inputs_batched(
-                            cit_inputs,
-                            local_parse,
-                            cfg,
-                            tokenizer=p_tok,
-                        )
-                    finally:
-                        if created_parse:
-                            _close_stage_runner(local_parse, local_parse_proc)
-                else:
-                    parsed_results = []
+                    parsed_results = _parse_citation_inputs_batched(
+                        cit_inputs,
+                        active_parse,
+                        cfg,
+                        tokenizer=parse_tokenizer,
+                    )
+                    doc_results = _assemble_doc_results(seg_results, parsed_results)
+                    _record_doc_results(doc_results)
 
-                doc_results = _assemble_doc_results(seg_results, parsed_results)
-                _record_doc_results(doc_results)
+        elif mode is _PipelineMode.SINGLE_GPU_CO_RESIDENT:
+            chunks = [
+                pending_docs[lo : lo + chunk_size]
+                for lo in range(0, len(pending_docs), chunk_size)
+            ]
+            single_gpu_ids = gpu_ids[:1] if gpu_ids else [0]
+            single_gpus = gpus[:1] if gpus else []
+            initial_handles = (
+                _submit_stage0_chunk(chunks[0], cfg.segmentation.back_fraction, pdf_pool)
+                if pdf_pool is not None
+                else None
+            )
+            active_seg, seg_proc = _create_stage_runner(
+                cfg.segmentation,
+                cfg,
+                base_url=cfg.execution.seg_base_url,
+                gpu_ids=single_gpu_ids,
+                gpus=single_gpus,
+                default_port=8100,
+                dual_resident=True,
+            )
+            owns_seg = True
+            active_parse, parse_proc = _create_stage_runner(
+                cfg.citation,
+                cfg,
+                base_url=cfg.execution.parse_base_url,
+                gpu_ids=single_gpu_ids,
+                gpus=single_gpus,
+                default_port=8101,
+                dual_resident=True,
+            )
+            owns_parse = True
+            _run_sequential_chunks(chunks, initial_handles)
+
+        else:
+            chunks = [
+                pending_docs[lo : lo + chunk_size]
+                for lo in range(0, len(pending_docs), chunk_size)
+            ]
+            initial_handles = (
+                _submit_stage0_chunk(chunks[0], cfg.segmentation.back_fraction, pdf_pool)
+                if pdf_pool is not None
+                else None
+            )
+            if active_seg is None:
+                active_seg, seg_proc = _create_stage_runner(
+                    cfg.segmentation,
+                    cfg,
+                    base_url=cfg.execution.seg_base_url,
+                    gpu_ids=(gpu_ids or [0]) if seg_auto_local else None,
+                    gpus=gpus if seg_auto_local else [],
+                    default_port=8100,
+                )
+                owns_seg = True
+            if active_parse is None:
+                active_parse, parse_proc = _create_stage_runner(
+                    cfg.citation,
+                    cfg,
+                    base_url=cfg.execution.parse_base_url,
+                    gpu_ids=(gpu_ids or [0]) if parse_auto_local else None,
+                    gpus=gpus if parse_auto_local else [],
+                    default_port=8101,
+                )
+                owns_parse = True
+            _run_sequential_chunks(chunks, initial_handles)
+
+        completed_normally = True
     finally:
-        if ckpt is not None:
-            ckpt.flush()
-        if owns_seg:
-            _close_stage_runner(active_seg, seg_proc)
-        if owns_parse:
-            _close_stage_runner(active_parse, parse_proc)
+        try:
+            if ckpt is not None:
+                ckpt.flush()
+        finally:
+            s1_cancel.set()
+            if owns_seg:
+                _close_stage_runner(active_seg, seg_proc)
+            if owns_parse:
+                _close_stage_runner(active_parse, parse_proc)
+            if s1_executor is not None:
+                s1_executor.shutdown(wait=True, cancel_futures=True)
+            _close_stage0_pool(pdf_pool, wait=completed_normally)
 
     if hf_repo and ckpt is not None:
         ckpt.push_to_hub(hf_repo, private=private, token=hf_token)

@@ -15,7 +15,10 @@ DEFAULT_CITATION_MODEL = "cometadata/citation-parsing-qwen3-4b-multilingual"
 _VALID_STAGES = frozenset({"segmentation", "citation"})
 _VALID_PRECISIONS = frozenset({"auto", "fp8", "bf16"})
 _VALID_QUANTIZATIONS = frozenset({"auto", "fp8", "none", "bf16"})
-_VALID_KV_DTYPES = frozenset({"auto", "fp8"})
+_VALID_KV_DTYPES = frozenset({"auto", "fp8", "bf16"})
+_VALID_TUNING_PROFILES = frozenset({"standard", "throughput"})
+_VALID_BLOCK_SIZES = frozenset({8, 16, 32, 64})
+_VALID_SPECULATIVE_METHODS = frozenset({"suffix", "ngram"})
 _VALID_BACKENDS = frozenset({"offline", "server"})
 _VALID_PROMPT_VARIANTS = frozenset({"default", "concise", "strict"})
 
@@ -354,6 +357,12 @@ class StageModelConfig:
     gpu_memory_utilization: float | None = None
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
+    tuning_profile: str = "standard"
+    block_size: int | None = None
+    attention_backend: str | None = None
+    async_scheduling: bool | None = None
+    speculative_method: str | None = None
+    num_speculative_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_id, str) or not self.model_id.strip():
@@ -392,7 +401,11 @@ class StageModelConfig:
             )
         object.__setattr__(self, "quantization", norm_quant)
 
-        norm_kv = self.kv_cache_dtype.strip().lower()
+        if not isinstance(self.kv_cache_dtype, str):
+            raise ValueError(
+                f"kv_cache_dtype must be one of {sorted(_VALID_KV_DTYPES)}, got {self.kv_cache_dtype!r}"
+            )
+        norm_kv = _normalize_precision_name(self.kv_cache_dtype)
         if norm_kv not in _VALID_KV_DTYPES:
             raise ValueError(
                 f"kv_cache_dtype must be one of {sorted(_VALID_KV_DTYPES)}, got {self.kv_cache_dtype!r}"
@@ -420,6 +433,64 @@ class StageModelConfig:
             _require_int("max_num_seqs", self.max_num_seqs, min_value=1)
         if self.max_num_batched_tokens is not None:
             _require_int("max_num_batched_tokens", self.max_num_batched_tokens, min_value=1)
+
+        if not isinstance(self.tuning_profile, str):
+            raise ValueError(
+                f"tuning_profile must be one of {sorted(_VALID_TUNING_PROFILES)}, "
+                f"got {self.tuning_profile!r}"
+            )
+        norm_profile = self.tuning_profile.strip().lower()
+        if norm_profile not in _VALID_TUNING_PROFILES:
+            raise ValueError(
+                f"tuning_profile must be one of {sorted(_VALID_TUNING_PROFILES)}, "
+                f"got {self.tuning_profile!r}"
+            )
+        object.__setattr__(self, "tuning_profile", norm_profile)
+
+        if self.block_size is not None:
+            _require_int("block_size", self.block_size, min_value=1)
+            if self.block_size not in _VALID_BLOCK_SIZES:
+                raise ValueError(
+                    f"block_size must be one of {sorted(_VALID_BLOCK_SIZES)}, "
+                    f"got {self.block_size!r}"
+                )
+
+        if self.attention_backend is not None:
+            if not isinstance(self.attention_backend, str):
+                raise ValueError(
+                    f"attention_backend must be a string or None, got {self.attention_backend!r}"
+                )
+            stripped_attn = self.attention_backend.strip()
+            if not stripped_attn or stripped_attn.lower() in ("auto", "none"):
+                object.__setattr__(self, "attention_backend", None)
+            else:
+                object.__setattr__(self, "attention_backend", stripped_attn.upper())
+
+        if self.async_scheduling is not None:
+            _require_bool("async_scheduling", self.async_scheduling)
+
+        if self.speculative_method is not None:
+            if not isinstance(self.speculative_method, str):
+                raise ValueError(
+                    f"speculative_method must be a string or None, got {self.speculative_method!r}"
+                )
+            norm_spec = self.speculative_method.strip().lower()
+            if not norm_spec or norm_spec == "none":
+                object.__setattr__(self, "speculative_method", None)
+            elif norm_spec not in _VALID_SPECULATIVE_METHODS:
+                raise ValueError(
+                    f"speculative_method must be one of {sorted(_VALID_SPECULATIVE_METHODS)}, "
+                    f"got {self.speculative_method!r}"
+                )
+            else:
+                object.__setattr__(self, "speculative_method", norm_spec)
+
+        if self.num_speculative_tokens is not None:
+            _require_int("num_speculative_tokens", self.num_speculative_tokens, min_value=1)
+            if self.num_speculative_tokens > 16:
+                raise ValueError(
+                    f"num_speculative_tokens must be in [1, 16], got {self.num_speculative_tokens!r}"
+                )
 
     def resolve_precision(self) -> str:
         """Resolve effective precision preference ('auto', 'fp8', or 'bf16')."""
@@ -500,6 +571,8 @@ class ExecutionConfig:
     seg_base_url: str | None = None
     parse_base_url: str | None = None
     api_key: str | None = None
+    pdf_workers: int | None = None
+    super_chunk_docs: int = 2500
 
     def __post_init__(self) -> None:
         if self.backend not in _VALID_BACKENDS:
@@ -516,6 +589,9 @@ class ExecutionConfig:
         _require_int("max_retries", self.max_retries, min_value=0)
         for bool_name in ("dual_resident", "resume", "write_parquet"):
             _require_bool(bool_name, getattr(self, bool_name))
+        if self.pdf_workers is not None:
+            _require_int("pdf_workers", self.pdf_workers, min_value=1)
+        _require_int("super_chunk_docs", self.super_chunk_docs, min_value=1)
 
     def with_overrides(self, **kwargs: Any) -> ExecutionConfig:
         """Return a new validated ExecutionConfig with selected fields replaced."""
@@ -633,7 +709,20 @@ class PipelineConfig:
                     exe_updates.update(value)
                 else:
                     raise TypeError("execution override must be ExecutionConfig or mapping")
-            elif key in ("precision", "quantization", "length_sort", "enable_prefix_caching", "enable_chunked_prefill"):
+            elif key in (
+                "precision",
+                "quantization",
+                "kv_cache_dtype",
+                "tuning_profile",
+                "block_size",
+                "attention_backend",
+                "async_scheduling",
+                "speculative_method",
+                "num_speculative_tokens",
+                "length_sort",
+                "enable_prefix_caching",
+                "enable_chunked_prefill",
+            ):
                 seg_updates[key] = value
                 cit_updates[key] = value
             elif key == "seg_model_id":

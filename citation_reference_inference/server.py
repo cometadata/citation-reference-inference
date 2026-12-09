@@ -10,13 +10,14 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.request
 
 from .config import StageModelConfig
-from .gpu import GPUInfo, detect_gpus, recommend_vllm_kwargs
+from .gpu import GPUInfo, detect_gpus, resolve_stage_vllm_kwargs
 from .offline import GenerationOutput, _select_retry_output, needs_guided_retry
 from .prompts import (
     CITATION_JSON_SCHEMA,
@@ -25,7 +26,32 @@ from .prompts import (
     unsort_items,
 )
 
+try:
+    import orjson as _orjson  # type: ignore
+except ImportError:
+    _orjson = None
+
 logger = logging.getLogger(__name__)
+
+
+def _json_dumps_bytes(payload: Any) -> bytes:
+    if _orjson is not None:
+        try:
+            return _orjson.dumps(payload)
+        except (TypeError, ValueError):
+            pass
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def _json_loads_bytes(raw: bytes | str) -> Any:
+    if _orjson is not None:
+        try:
+            return _orjson.loads(raw)
+        except ValueError:
+            pass
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return json.loads(bytes(raw).decode("utf-8"))
+    return json.loads(raw)
 
 
 def build_vllm_serve_command(
@@ -40,36 +66,8 @@ def build_vllm_serve_command(
 ) -> list[str]:
     """Build the tuned `vllm serve` command line for a stage model config."""
     resolved_gpus = list(gpus) if gpus is not None else detect_gpus()
-    tuned = recommend_vllm_kwargs(
-        resolved_gpus,
-        model_cfg.stage,
-        precision=model_cfg.resolve_precision(),
-        max_model_len=model_cfg.max_model_len,
-    )
-    gpu_mem = (
-        model_cfg.gpu_memory_utilization
-        if model_cfg.gpu_memory_utilization is not None
-        else tuned["gpu_memory_utilization"]
-    )
-    max_seqs = (
-        model_cfg.max_num_seqs if model_cfg.max_num_seqs is not None else tuned["max_num_seqs"]
-    )
-    max_batched = (
-        model_cfg.max_num_batched_tokens
-        if model_cfg.max_num_batched_tokens is not None
-        else tuned["max_num_batched_tokens"]
-    )
-
+    tuned = resolve_stage_vllm_kwargs(model_cfg, resolved_gpus)
     kv_dtype = str(tuned.get("kv_cache_dtype", "auto"))
-    if model_cfg.kv_cache_dtype != "auto":
-        can_fp8_kv = all(g.supports_fp8 for g in resolved_gpus) if resolved_gpus else True
-        if model_cfg.kv_cache_dtype == "fp8" and not can_fp8_kv:
-            logger.warning(
-                "Requested kv_cache_dtype=fp8 on GPUs without native FP8 support; using auto."
-            )
-            kv_dtype = "auto"
-        else:
-            kv_dtype = model_cfg.kv_cache_dtype
 
     cmd: list[str] = [
         "vllm",
@@ -82,13 +80,13 @@ def build_vllm_serve_command(
         "--dtype",
         str(tuned["dtype"]),
         "--max-model-len",
-        str(model_cfg.max_model_len),
+        str(tuned["max_model_len"]),
         "--gpu-memory-utilization",
-        str(gpu_mem),
+        str(tuned["gpu_memory_utilization"]),
         "--max-num-seqs",
-        str(max_seqs),
+        str(tuned["max_num_seqs"]),
         "--max-num-batched-tokens",
-        str(max_batched),
+        str(tuned["max_num_batched_tokens"]),
     ]
 
     if tuned.get("quantization") == "fp8":
@@ -96,10 +94,28 @@ def build_vllm_serve_command(
     else:
         cmd.extend(["--kv-cache-dtype", kv_dtype])
 
-    if model_cfg.enable_prefix_caching:
+    if tuned.get("enable_prefix_caching"):
         cmd.append("--enable-prefix-caching")
-    if model_cfg.enable_chunked_prefill:
+    if tuned.get("enable_chunked_prefill"):
         cmd.append("--enable-chunked-prefill")
+    if tuned.get("block_size") is not None:
+        cmd.extend(["--block-size", str(tuned["block_size"])])
+    if tuned.get("async_scheduling"):
+        cmd.append("--async-scheduling")
+    if tuned.get("compilation_config"):
+        cmd.extend(
+            [
+                "--compilation-config",
+                json.dumps(tuned["compilation_config"], separators=(",", ":")),
+            ]
+        )
+    if tuned.get("speculative_config"):
+        cmd.extend(
+            [
+                "--speculative-config",
+                json.dumps(tuned["speculative_config"], separators=(",", ":")),
+            ]
+        )
 
     dp_size = data_parallel_size
     if dp_size is None and gpu_ids is not None and len(gpu_ids) > 1:
@@ -125,18 +141,22 @@ def launch_vllm_server(
     log_path: str | Path | None = None,
 ) -> subprocess.Popen[Any]:
     """Spawn a background `vllm serve` process pinned to optional CUDA_VISIBLE_DEVICES."""
+    resolved_gpus = list(gpus) if gpus is not None else detect_gpus()
+    tuned = resolve_stage_vllm_kwargs(model_cfg, resolved_gpus)
     cmd = build_vllm_serve_command(
         model_cfg,
         port=port,
         host=host,
         gpu_ids=gpu_ids,
         data_parallel_size=data_parallel_size,
-        gpus=gpus,
+        gpus=resolved_gpus,
         extra_args=extra_args,
     )
     env = dict(os.environ)
     if gpu_ids is not None:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in gpu_ids)
+    if tuned.get("attention_backend"):
+        env.setdefault("VLLM_ATTENTION_BACKEND", str(tuned["attention_backend"]))
 
     stdout_target: Any = subprocess.DEVNULL
     stderr_target: Any = subprocess.STDOUT
@@ -289,6 +309,13 @@ class OpenAIVLLMClient:
         self.max_retries = max(0, int(max_retries))
         self.backoff_base_s = float(backoff_base_s)
         self._transport = transport
+        self._req_headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        self._executor: ThreadPoolExecutor | None = None
+        self._executor_lock = threading.Lock()
+        self._closed = False
 
         self._session: Any | None = None
         if self._transport is None and not prefer_urllib:
@@ -306,37 +333,42 @@ class OpenAIVLLMClient:
                 self._session = None
 
     def _headers(self) -> dict[str, str]:
-        return {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
-        }
+        return self._req_headers
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._executor_lock:
+            if self._closed:
+                raise RuntimeError("OpenAIVLLMClient has been closed")
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=self.max_concurrency)
+            return self._executor
 
     def _post_once(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self._transport is not None:
-            return self._transport(self.endpoint_url, self._headers(), payload, self.timeout_s)
+            return self._transport(self.endpoint_url, self._req_headers, payload, self.timeout_s)
 
-        if self._session is not None:
-            resp = self._session.post(
+        body = _json_dumps_bytes(payload)
+        session = self._session
+        if session is not None:
+            resp = session.post(
                 self.endpoint_url,
-                headers=self._headers(),
-                json=payload,
+                headers=self._req_headers,
+                data=body,
                 timeout=self.timeout_s,
             )
             if resp.status_code >= 400:
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:400]}")
-            return resp.json()
+            return _json_loads_bytes(resp.content)
 
-        body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.endpoint_url,
             data=body,
-            headers=self._headers(),
+            headers=self._req_headers,
             method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw)
+                return _json_loads_bytes(resp.read())
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -348,10 +380,14 @@ class OpenAIVLLMClient:
     def _post_with_retries(self, payload: dict[str, Any]) -> dict[str, Any]:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            if self._closed:
+                raise RuntimeError("OpenAIVLLMClient has been closed")
             try:
                 return self._post_once(payload)
             except Exception as exc:
                 last_exc = exc
+                if self._closed:
+                    raise RuntimeError("OpenAIVLLMClient has been closed") from exc
                 if _is_permission_error(exc):
                     raise
                 msg = str(exc)
@@ -428,7 +464,6 @@ class OpenAIVLLMClient:
             return []
 
         item_list = list(items)
-        workers = min(self.max_concurrency, len(item_list))
 
         def _pass1(pair: tuple[str, str]) -> GenerationOutput:
             sys_prompt, user_text = pair
@@ -451,8 +486,8 @@ class OpenAIVLLMClient:
             ordered_items = item_list
             inv_perm = None
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            ordered_outputs = list(pool.map(_pass1, ordered_items))
+        pool = self._get_executor()
+        ordered_outputs = list(pool.map(_pass1, ordered_items))
 
         outputs = unsort_items(ordered_outputs, inv_perm) if inv_perm is not None else ordered_outputs
 
@@ -494,25 +529,35 @@ class OpenAIVLLMClient:
             )
             return orig_idx, out
 
-        with ThreadPoolExecutor(max_workers=min(workers, len(retry_indices))) as pool:
-            for orig_idx, retried in pool.map(_pass2, retry_indices):
-                num_blocks = block_counts[orig_idx] if block_counts is not None else None
-                outputs[orig_idx] = _select_retry_output(
-                    outputs[orig_idx],
-                    retried,
-                    task=task,
-                    num_blocks=num_blocks,
-                )
+        for orig_idx, retried in pool.map(_pass2, retry_indices):
+            num_blocks = block_counts[orig_idx] if block_counts is not None else None
+            outputs[orig_idx] = _select_retry_output(
+                outputs[orig_idx],
+                retried,
+                task=task,
+                num_blocks=num_blocks,
+            )
 
         return outputs
 
     def close(self) -> None:
-        if self._session is not None:
+        with self._executor_lock:
+            self._closed = True
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
             try:
-                self._session.close()
+                executor.shutdown(wait=True, cancel_futures=True)
             except Exception:
                 pass
+        with self._executor_lock:
+            session = self._session
             self._session = None
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
     def __enter__(self) -> OpenAIVLLMClient:
         return self

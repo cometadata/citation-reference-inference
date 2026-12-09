@@ -89,6 +89,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipe.add_argument("--seg-model", default=None, help="Override Stage 1 model ID or local path.")
     p_pipe.add_argument("--parse-model", default=None, help="Override Stage 2 model ID or local path.")
     p_pipe.add_argument("--pdf-chunk-size", type=int, default=None, help="PDFs processed per chunk.")
+    p_pipe.add_argument(
+        "--super-chunk-docs",
+        type=int,
+        default=None,
+        help="PDFs grouped per single-GPU two-phase super-chunk.",
+    )
     p_pipe.add_argument("--batch-size", type=int, default=None, help="Citations processed per inference batch.")
     p_pipe.add_argument("--shard-size", type=int, default=None, help="Records flushed per output shard.")
     p_pipe.add_argument("--parquet", action="store_true", default=None, help="Also write Parquet shard mirrors.")
@@ -276,6 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seg_model_id=args.seg_model,
                 citation_model_id=args.parse_model,
                 pdf_chunk_size=args.pdf_chunk_size,
+                super_chunk_docs=args.super_chunk_docs,
                 shard_size=args.shard_size,
                 batch_size=args.batch_size,
                 dual_resident=True if args.dual_resident else None,

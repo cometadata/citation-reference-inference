@@ -5,12 +5,14 @@ Production vLLM inference and evaluation package for two fine-tuned `Qwen/Qwen3-
 1. Stage 1 reference segmentation: [`cometadata/reference-segmentation-qwen3-4b`](https://huggingface.co/cometadata/reference-segmentation-qwen3-4b)
 2. Stage 2 multilingual citation parsing: [`cometadata/citation-parsing-qwen3-4b-multilingual`](https://huggingface.co/cometadata/citation-parsing-qwen3-4b-multilingual)
 
-On `sm_89+` Ada, Hopper, and Blackwell GPUs, the default configuration runs FP8 W8A8 weights with FP8 KV cache, automatic prefix caching, chunked prefill, longest-first length sorting, and 2-pass selective guided-JSON retry. On `< sm_89` Ampere GPUs such as A100 and A10G, `recommend_vllm_kwargs` falls back to tuned BF16 automatically.
+On `sm_89+` Ada, Hopper, and Blackwell GPUs, the default `throughput` configuration runs FP8 W8A8 weights with FP8 KV cache, `block_size=16`, asynchronous V1 scheduling, stage-specific attention selection (FlashInfer cascade shared-prefix attention for Stage 2 citation parsing and FlashAttention for 16k-context Stage 1 reference segmentation), lossless `CompiledChatTemplate` BPE pre-tokenization (`TokensPrompt`), exact greedy batch deduplication, longest-first token-length sorting, and 2-pass selective guided-JSON retry. On `< sm_89` Ampere GPUs such as A100 and A10G, `recommend_vllm_kwargs` falls back to tuned BF16 automatically.
 
-Measured production performance:
-- Single H200 with FP8 W8A8: `17.20 PDFs/s` on Stage 1, `189.22 citations/s` on Stage 2, and `140.60 end-to-end refs/s`, surpassing 32-vCPU GROBID 0.8.1 at `118.92 refs/s` on one GPU.
-- Single L40S with FP8 W8A8 at `$1.80/hr`: `86.61 citations/s`, costing `$119.50` to parse 20.7M OJS references.
-- Benchmark accuracy preserved under FP8: `0.9646-0.9677` OJS Stratified, `0.9681-0.9756` OJS 20.7M Pop-Weighted, `0.9960-0.9968` PMC Unseen Journals, `1.0000` Reference Presence F1, and `0.9974-0.9996` Exact `ref_starts` Boundary F1.
+Measured production performance on Hugging Face Jobs (`benchmarks/gpu_benchmark.py`), reporting strictly unique GPU throughput (`6,548` unique rows) separately from deduplicated corpus-mix throughput (`8,192` rows with `33%` batch overlap):
+- Single H200 (`sm_90`, 141 GB) with FP8 W8A8: `18.71 PDFs/s` on Stage 1; on Stage 2, `282.24 unique citations/s` at `33,220 out_tok/s` in the full repo run (`323.85 unique citations/s` after Pass-2 grammar warmup) and `474.35 citations/s` on the `8,192`-row corpus mix with `33%` batch overlap; `193.71 end-to-end refs/s` warm dual-resident and `54.44 end-to-end refs/s` cold two-phase `run_pipeline`.
+- Dual H200 (`h200x2`, 2x 141 GB) with data-parallel workers and `SPLIT_GPU_PIPELINE`: `32.43 PDFs/s` on Stage 1; on Stage 2, `479.37 unique citations/s` at `56,423 out_tok/s` and `835.62 citations/s` on the `8,192`-row corpus mix; `289.19 end-to-end refs/s` warm and `74.73 refs/s` cold.
+- Single RTX PRO 6000 Blackwell (`sm_120`, 96 GB) at `$2.75/hr`: `12.10 PDFs/s` on Stage 1; on Stage 2, `192.01 unique citations/s` at `22,579 out_tok/s` and `295.19 citations/s` on the `8,192`-row corpus mix (`$53.60-$82.40` per 20.7M OJS refs); `136.23 end-to-end refs/s` warm and `57.10 refs/s` cold.
+- Single L4 (`sm_89`, 24 GB, 72W) at `$0.80/hr`: fits 4B FP8 weights and FP8 KV cache within 22.6 GiB VRAM (`24.90 unique citations/s`, `36.62 citations/s` on the `8,192`-row corpus mix).
+- Benchmark accuracy preserved across all tested GPUs: `0.9676-0.9692` OJS Stratified, `0.9724-0.9757` OJS 20.7M Pop-Weighted, `0.9963-0.9965` PMC Unseen Journals, `0.9907` Reference Presence F1, and `0.9809-0.9828` Exact `ref_starts` Boundary F1.
 
 ## Installation
 
@@ -71,7 +73,7 @@ citation-ref parse hf://datasets/cometadata/multilingual-ojs-citation-parsing-ev
   --split ojs_test \
   --column raw_citation \
   --output ./out/parsed \
-  --batch-size 4096 \
+  --batch-size 16384 \
   --shard-size 50000 \
   --presplit-merged
 ```
@@ -174,18 +176,19 @@ for doc in doc_results:
 
 ## Hardware auto-tuning
 
-`citation_reference_inference.gpu.recommend_vllm_kwargs` inspects compute capability and VRAM across visible GPUs and selects precision, KV cache dtype, and batching limits automatically.
+`citation_reference_inference.gpu.recommend_vllm_kwargs` and `resolve_stage_vllm_kwargs` inspect compute capability and VRAM across visible GPUs and select precision, KV cache dtype, block size, CUDA graph capture ladders, stage-specific attention backend, and batching limits automatically. Bundled YAML configs enable `tuning_profile: throughput`; Python dataclass constructors keep `tuning_profile="standard"` as a conservative programmatic baseline.
 
-| GPU tier | Compute cap | Precision (`auto`) | KV cache | `gpu_memory_utilization` | `max_num_seqs` cit / seg | `max_num_batched_tokens` | Measured throughput & cost |
+| GPU tier (`throughput` profile) | Compute cap | Precision (`auto`) | KV cache | `gpu_memory_utilization` | `max_num_seqs` cit / seg | `max_num_batched_tokens` | Measured throughput & cost |
 |---|---|---|---:|---:|---:|---:|---|
-| H200 / H100 80GB+, `>= 75 GB` | `sm_90` | FP8 W8A8 | `fp8` | `0.92` | `1024` / `256` | `32768` | H200: `17.20 PDFs/s` S1, `189.22 cit/s` S2, `140.60 refs/s` E2E |
-| L40S 48GB, `38-74 GB` | `sm_89` | FP8 W8A8 | `fp8` | `0.92` | `512` / `128` | `16384` | L40S: `86.61 cit/s` at `$1.80/hr`, `$119.50` per 20.7M OJS refs |
-| A100 80GB, `>= 75 GB` | `sm_80` | BF16 fallback | `auto` | `0.92` | `512` / `256` | `16384` | Automatic `< sm_89` BF16 fallback with no FP8 hardware kernels |
-| L4 24GB, `< 38 GB` | `sm_89` | FP8 W8A8 | `fp8` | `0.88` | `256` / `64` | `8192` | Fits 4B FP8 weights and KV cache within 24 GB VRAM |
+| H200 141GB / RTX PRO 6000 96GB, `>= 90 GB` | `sm_90` / `sm_120` | FP8 W8A8 | `fp8` | `0.92` | `2048` / `256` | `65536` | 1x H200: `18.71 PDFs/s` S1, `282.24` uniq (`323.85` post-warmup) / `474.35` corpus cit/s S2, `193.71 refs/s` E2E; 2x H200: `479.37` uniq / `835.62` corpus cit/s S2, `289.19 refs/s` E2E; RTX PRO 6000: `192.01` uniq / `295.19` corpus cit/s S2 (`$53.60-$82.40` / 20.7M refs at `$2.75/hr`) |
+| H100 80GB, `75-89 GB` | `sm_90` | FP8 W8A8 | `fp8` | `0.92` | `1536` / `256` | `65536` | Hopper FlashInfer XQA + FA3 long-context segmentation |
+| L40S 48GB, `38-74 GB` | `sm_89` | FP8 W8A8 | `fp8` | `0.92` | `1024` / `128` | `32768` | Mid-tier Ada FP8 with automatic `< 75 GB` co-resident halving at `gmu <= 0.50` |
+| A100 80GB, `>= 75 GB` | `sm_80` | BF16 fallback | `auto` | `0.92` | `1024` / `256` | `32768` | Automatic `< sm_89` BF16 fallback with no FP8 hardware kernels |
+| L4 24GB, `< 38 GB` | `sm_89` | FP8 W8A8 | `fp8` | `0.88` | `512` / `64` | `16384` | L4 (72W): `24.90` uniq / `36.62` corpus cit/s S2 at `$0.80/hr` within 24 GB VRAM |
 
-`recommend_pipeline_gpu_split` partitions multi-GPU pools between Stage 1 and Stage 2 to match measured stage throughput ratios:
-- `1 GPU`: time-sliced on `[0]`, or co-located on `[0]` with `--dual-resident` on `>= 48 GB` VRAM.
-- `2 GPUs`: `1:1` split assigning `[0]` to Stage 1 and `[1]` to Stage 2.
+`recommend_pipeline_gpu_split` and `run_pipeline` adapt execution mode to available GPUs:
+- `1 GPU`: two-phase super-chunked execution (`super_chunk_docs: 2500`, overridable via `--super-chunk-docs` or `SUPER_CHUNK_DOCS`) runs Stage 1 at full `0.92` VRAM across the super-chunk with spawned multi-core Stage 0 PDF prefetching, releases Stage 1 cleanly, and streams coalesced Stage 2 batches with monotonic document checkpoint commits; or co-locates both models at `0.42` VRAM with `--dual-resident` on `>= 48 GB` GPUs.
+- `2 GPUs`: `1:1` split assigning `[0]` to Stage 1 and `[1]` to Stage 2, booting both engines concurrently and overlapping Stage 0, Stage 1, and Stage 2 across chunks.
 - `4 GPUs`: `1:3` split assigning `[0]` to Stage 1 and `[1, 2, 3]` to Stage 2.
 - `8 GPUs` on H100/H200: `2:6` split assigning `[0, 1]` to Stage 1 and `[2, 3, 4, 5, 6, 7]` to Stage 2.
 - `8 GPUs` on L40S: `3:5` split assigning `[0, 1, 2]` to Stage 1 and `[3, 4, 5, 6, 7]` to Stage 2.
@@ -216,6 +219,7 @@ segmentation:
   first_pass_max_tokens: 1024
   retry_max_tokens: 1536
   precision: auto
+  tuning_profile: throughput
   enable_prefix_caching: true
   enable_chunked_prefill: true
   length_sort: true
@@ -228,6 +232,7 @@ citation:
   first_pass_max_tokens: 384
   retry_max_tokens: 512
   precision: auto
+  tuning_profile: throughput
   enable_prefix_caching: true
   enable_chunked_prefill: true
   length_sort: true
@@ -243,8 +248,10 @@ execution:
   backend: offline
   pdf_chunk_size: 500
   shard_size: 50000
-  batch_size: 4096
+  batch_size: 16384
   dual_resident: false
+  max_concurrency: 512
+  super_chunk_docs: 2500
   resume: true
   write_parquet: false
 ```
@@ -258,7 +265,7 @@ python3 -m unittest discover -s tests -v
 pytest -v
 ```
 
-`citation_reference_inference.eval.citation_scorer` embeds the exact audited JATS citation scorer matching all 6,691 ground-truth scores across `ojs_test` 485x3, `pmc_test` 774x3, and `ojs_train` 1,457x2 with 0 mismatches.
+`citation_reference_inference.eval.citation_scorer` embeds the exact audited JATS citation scorer matching all 6,691 ground-truth scores across `ojs_test` 485x3, `pmc_test` 774x3, and `ojs_train` 1,457x2 with 0 mismatches. Live multi-split evaluation coalesces `ojs_test`, `pmc_test`, and `ojs_uncertain` into a single Stage 2 engine pass, and runs Stage 1 and Stage 2 concurrently on multi-GPU hosts. Reproducible end-to-end GPU throughput and accuracy parity benchmarks can be executed via `python3 benchmarks/gpu_benchmark.py`.
 
 ## Hugging Face Jobs
 

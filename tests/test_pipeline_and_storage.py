@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import importlib
 import json
 import logging
@@ -9,6 +10,8 @@ from pathlib import Path
 import signal
 import sys
 import tempfile
+import threading
+import time
 from typing import Any, Sequence
 import unittest
 from unittest.mock import patch
@@ -17,20 +20,24 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from citation_reference_inference.config import PipelineConfig
 from citation_reference_inference.gpu import GPUInfo
 from citation_reference_inference.hf_jobs import hf_job_runner
 from citation_reference_inference.offline import GenerationOutput
 from citation_reference_inference.pdf_blocks import VisualBlock
 from citation_reference_inference.pipeline import (
+    DocCompletionStream,
     ParsedCitationResult,
     SegmentationResult,
     _assemble_doc_results,
     _build_citation_inputs_from_seg,
+    _clone_parsed_citation,
     parse_citations,
     run_pipeline,
     segment_references,
 )
 from citation_reference_inference.storage import (
+    CitationInput,
     DocumentInput,
     ShardCheckpointManager,
     load_citation_inputs,
@@ -684,6 +691,622 @@ class TestPipelineAndStorage(unittest.TestCase):
                 self.assertTrue((Path(tmpdir) / "shard_00000.parquet").is_file())
                 self.assertFalse((Path(tmpdir) / "shard_00000.parquet.tmp").exists())
                 self.assertIsNotNone(captured_schema[0])
+
+    def test_greedy_deduplication_clone_isolation_and_nonzero_temperature(self) -> None:
+        cits = [
+            "Alpha, A. (2020). Study one. J. Test, 1, 1-10.",
+            "Beta, B. (2021). Study two. J. Test, 2, 11-20.",
+            "Alpha, A. (2020). Study one. J. Test, 1, 1-10.",
+            "Gamma, C. (2022). Study three. J. Test, 3, 21-30.",
+            "Beta, B. (2021). Study two. J. Test, 2, 11-20.",
+        ]
+        greedy_eng = _MockParseEngine()
+        results = parse_citations(cits, engine=greedy_eng)
+        self.assertEqual(len(greedy_eng.seen_prompts), 3)
+        self.assertEqual(len(results), 5)
+        self.assertEqual(
+            [r.parsed["article_title"] for r in results if r.parsed is not None],
+            [c[:40] for c in cits],
+        )
+
+        # Mutating one duplicate result must not alias another or the serialized dict.
+        self.assertIsNotNone(results[0].parsed)
+        self.assertIsNotNone(results[2].parsed)
+        assert results[0].parsed is not None and results[2].parsed is not None
+        as_dict_ref = asdict(results[0])
+        self.assertEqual(results[0].to_dict(), as_dict_ref)
+
+        results[0].parsed["article_title"] = "MUTATED"
+        results[0].parsed["authors"][0]["surname"] = "Changed"
+        results[0].errors.append("local_err")
+        self.assertEqual(results[2].parsed["article_title"], cits[2][:40])
+        self.assertEqual(results[2].parsed["authors"][0]["surname"], "Author")
+        self.assertEqual(results[2].errors, [])
+
+        # Non-zero temperature disables deduplication completely.
+        sampled_eng = _MockParseEngine()
+        sampled_cfg = PipelineConfig().with_overrides(citation={"temperature": 0.7})
+        sampled_results = parse_citations(cits, config=sampled_cfg, engine=sampled_eng)
+        self.assertEqual(len(sampled_eng.seen_prompts), 5)
+        self.assertEqual(len(sampled_results), 5)
+
+    def test_single_gpu_two_phase_super_chunk_and_doc_completion_stream(self) -> None:
+        h200_1 = [GPUInfo(0, "NVIDIA H200", 141_000, (9, 0))]
+        base_docs = _sample_docs()
+        docs_4 = [
+            DocumentInput(doc_id="d0", blocks=base_docs[0].blocks),
+            DocumentInput(doc_id="d1", blocks=base_docs[1].blocks),
+            DocumentInput(doc_id="d2", blocks=base_docs[0].blocks),
+            DocumentInput(doc_id="d3", blocks=base_docs[1].blocks),
+        ]
+
+        class _FakeProc:
+            def __init__(self, port: int) -> None:
+                self.port = port
+                self.pid = 80000 + port
+
+            def poll(self) -> int | None:
+                return None
+
+        seen_parse_batches: list[int] = []
+
+        class _CountingHTTPClient:
+            def __init__(self, base_url: str, model_id: str, **kwargs: Any) -> None:
+                self.base_url = base_url
+                self.model_id = model_id
+
+            def generate_batch_with_retry(
+                self,
+                items: Sequence[tuple[str, str]],
+                *,
+                task: str,
+                **kwargs: Any,
+            ) -> list[GenerationOutput]:
+                if task == "citation":
+                    seen_parse_batches.append(len(items))
+                outs: list[GenerationOutput] = []
+                for _sys_p, user_p in items:
+                    if task == "segmentation":
+                        if "No references cited" in user_p:
+                            txt = json.dumps({"start": None, "end": None, "ref_starts": []})
+                        else:
+                            txt = json.dumps({"start": 2, "end": 4, "ref_starts": [2, 4]})
+                    else:
+                        txt = json.dumps(
+                            {
+                                "authors": [{"surname": "Author", "given_names": "A."}],
+                                "collab": None,
+                                "article_title": user_p[:30],
+                                "source": "Journal",
+                                "year": "2023",
+                                "volume": "1",
+                                "issue": None,
+                                "fpage": "1",
+                                "lpage": "5",
+                                "doi": None,
+                                "pmid": None,
+                                "publication_type": "journal",
+                            }
+                        )
+                    outs.append(GenerationOutput(text=txt, output_tokens=20))
+                return outs
+
+            def close(self) -> None:
+                return
+
+        timeline: list[str] = []
+
+        def _mock_launch(model_cfg: Any, **kwargs: Any) -> Any:
+            timeline.append(f"launch:{kwargs['port']}")
+            return _FakeProc(kwargs["port"])
+
+        def _mock_shutdown(proc: Any, **kwargs: Any) -> None:
+            timeline.append(f"shutdown:{proc.port}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch("citation_reference_inference.pipeline.detect_gpus", return_value=h200_1),
+                patch("citation_reference_inference.pipeline.get_physical_gpu_ids", return_value=[0]),
+                patch("citation_reference_inference.pipeline.launch_vllm_server", side_effect=_mock_launch),
+                patch("citation_reference_inference.pipeline.wait_for_server"),
+                patch("citation_reference_inference.pipeline.shutdown_server", side_effect=_mock_shutdown),
+                patch("citation_reference_inference.pipeline.OpenAIVLLMClient", _CountingHTTPClient),
+            ):
+                results = run_pipeline(
+                    docs_4,
+                    output_dir=tmpdir,
+                    backend="server",
+                    dual_resident=False,
+                    pdf_chunk_size=1,
+                    batch_size=16,
+                    shard_size=1,
+                )
+
+            self.assertEqual(timeline, ["launch:8100", "shutdown:8100", "launch:8101", "shutdown:8101"])
+            self.assertEqual([r.doc_id for r in results], ["d0", "d1", "d2", "d3"])
+            self.assertEqual([len(r.citations) for r in results], [2, 0, 2, 0])
+            # Cross-document dedup across d0 and d2 collapses 4 citations to 2 unique prompts.
+            self.assertEqual(seen_parse_batches, [2])
+
+            ckpt = ShardCheckpointManager(tmpdir, resume=True, id_field="doc_id")
+            persisted = list(ckpt.iter_all_records())
+            self.assertEqual([r["doc_id"] for r in persisted], ["d0", "d1", "d2", "d3"])
+
+        # Straddling Stage 2 batches (batch_size=3 across [2, 0, 2, 0] refs) commit monotonically per batch.
+        with tempfile.TemporaryDirectory() as tmpdir_straddle:
+            ckpt_s = ShardCheckpointManager(tmpdir_straddle, shard_size=10, resume=False, id_field="doc_id")
+            recorded_ids: list[str] = []
+            orig_add = ckpt_s.add_record
+
+            def _spy_add(record_id: str, record: dict[str, Any], *, weight: int = 1) -> Any:
+                recorded_ids.append(record_id)
+                return orig_add(record_id, record, weight=weight)
+
+            ckpt_s.add_record = _spy_add  # type: ignore[method-assign]
+            with (
+                patch("citation_reference_inference.pipeline.detect_gpus", return_value=h200_1),
+                patch("citation_reference_inference.pipeline.get_physical_gpu_ids", return_value=[0]),
+                patch("citation_reference_inference.pipeline.launch_vllm_server", side_effect=_mock_launch),
+                patch("citation_reference_inference.pipeline.wait_for_server"),
+                patch("citation_reference_inference.pipeline.shutdown_server", side_effect=_mock_shutdown),
+                patch("citation_reference_inference.pipeline.OpenAIVLLMClient", _CountingHTTPClient),
+            ):
+                straddle_res = run_pipeline(
+                    docs_4,
+                    backend="server",
+                    dual_resident=False,
+                    pdf_chunk_size=1,
+                    batch_size=3,
+                    checkpoint_manager=ckpt_s,
+                )
+            self.assertEqual([r.doc_id for r in straddle_res], ["d0", "d1", "d2", "d3"])
+            self.assertEqual([len(r.citations) for r in straddle_res], [2, 0, 2, 0])
+            self.assertEqual(recorded_ids, ["d0", "d1", "d2", "d3"])
+
+        # Zero-citation corpus skips Stage 2 boot completely.
+        zero_timeline: list[str] = []
+
+        def _mock_launch_zero(model_cfg: Any, **kwargs: Any) -> Any:
+            zero_timeline.append(f"launch:{kwargs['port']}")
+            return _FakeProc(kwargs["port"])
+
+        def _mock_shutdown_zero(proc: Any, **kwargs: Any) -> None:
+            zero_timeline.append(f"shutdown:{proc.port}")
+
+        with (
+            patch("citation_reference_inference.pipeline.detect_gpus", return_value=h200_1),
+            patch("citation_reference_inference.pipeline.get_physical_gpu_ids", return_value=[0]),
+            patch("citation_reference_inference.pipeline.launch_vllm_server", side_effect=_mock_launch_zero),
+            patch("citation_reference_inference.pipeline.wait_for_server"),
+            patch("citation_reference_inference.pipeline.shutdown_server", side_effect=_mock_shutdown_zero),
+            patch("citation_reference_inference.pipeline.OpenAIVLLMClient", _CountingHTTPClient),
+        ):
+            zero_res = run_pipeline(
+                [docs_4[1], docs_4[3]],
+                backend="server",
+                dual_resident=False,
+                pdf_chunk_size=1,
+            )
+        self.assertEqual(zero_timeline, ["launch:8100", "shutdown:8100"])
+        self.assertEqual([r.doc_id for r in zero_res], ["d1", "d3"])
+        self.assertEqual([len(r.citations) for r in zero_res], [0, 0])
+
+    def test_split_gpu_offline_parallel_boot_and_chat_dispatch(self) -> None:
+        h200_2 = [
+            GPUInfo(0, "NVIDIA H200", 141_000, (9, 0)),
+            GPUInfo(1, "NVIDIA H200", 141_000, (9, 0)),
+        ]
+        base_docs = _sample_docs()
+        docs_3 = [
+            DocumentInput(doc_id="p0", blocks=base_docs[0].blocks),
+            DocumentInput(doc_id="p1", blocks=base_docs[1].blocks),
+            DocumentInput(doc_id="p2", blocks=base_docs[0].blocks),
+        ]
+        events: list[str] = []
+
+        class _FakeDPEngine:
+            def __init__(self, stage_cfg: Any, **kwargs: Any) -> None:
+                self.stage = stage_cfg.stage
+                self.kwargs = kwargs
+                events.append(f"init:{self.stage}:spawn={kwargs.get('force_spawn')}:wait={kwargs.get('wait_until_ready')}")
+
+            def wait_ready(self) -> None:
+                events.append(f"ready:{self.stage}")
+
+            def generate_chat_with_retry(
+                self,
+                system_prompt: str,
+                user_contents: Sequence[str],
+                **kwargs: Any,
+            ) -> list[GenerationOutput]:
+                events.append(f"chat:{self.stage}:{len(user_contents)}")
+                outs: list[GenerationOutput] = []
+                for u in user_contents:
+                    if self.stage == "segmentation":
+                        if "No references cited" in u:
+                            txt = json.dumps({"start": None, "end": None, "ref_starts": []})
+                        else:
+                            txt = json.dumps({"start": 2, "end": 4, "ref_starts": [2, 4]})
+                    else:
+                        txt = json.dumps(
+                            {
+                                "authors": [{"surname": "Author", "given_names": "A."}],
+                                "collab": None,
+                                "article_title": u[:30],
+                                "source": "Journal",
+                                "year": "2023",
+                                "volume": "1",
+                                "issue": None,
+                                "fpage": "1",
+                                "lpage": "5",
+                                "doi": None,
+                                "pmid": None,
+                                "publication_type": "journal",
+                            }
+                        )
+                    outs.append(GenerationOutput(text=txt, output_tokens=18))
+                return outs
+
+            def close(self) -> None:
+                events.append(f"close:{self.stage}")
+
+        with (
+            patch("citation_reference_inference.pipeline.detect_gpus", return_value=h200_2),
+            patch("citation_reference_inference.pipeline.get_physical_gpu_ids", return_value=[0, 1]),
+            patch("citation_reference_inference.pipeline.DataParallelOfflineEngine", _FakeDPEngine),
+        ):
+            results = run_pipeline(docs_3, backend="offline", pdf_chunk_size=1)
+
+        self.assertEqual(
+            events[:4],
+            [
+                "init:segmentation:spawn=True:wait=False",
+                "init:citation:spawn=True:wait=False",
+                "ready:segmentation",
+                "ready:citation",
+            ],
+        )
+        self.assertIn("close:segmentation", events)
+        self.assertIn("close:citation", events)
+        self.assertEqual([r.doc_id for r in results], ["p0", "p1", "p2"])
+        self.assertEqual([len(r.citations) for r in results], [2, 0, 2])
+
+    def test_hf_job_runner_optional_bool_preserves_yaml_presplit(self) -> None:
+        self.assertIsNone(hf_job_runner._parse_optional_bool(None))
+        self.assertIsNone(hf_job_runner._parse_optional_bool(""))
+        self.assertIsNone(hf_job_runner._parse_optional_bool("   "))
+        self.assertIs(hf_job_runner._parse_optional_bool("true"), True)
+        self.assertIs(hf_job_runner._parse_optional_bool("1"), True)
+        self.assertIs(hf_job_runner._parse_optional_bool("false"), False)
+        self.assertIs(hf_job_runner._parse_optional_bool("0"), False)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_yaml = Path(tmpdir) / "presplit.yaml"
+            cfg_yaml.write_text(
+                "name: presplit_yaml\n"
+                "mitigations:\n"
+                "  presplit_merged_refs: true\n",
+                encoding="utf-8",
+            )
+            in_jsonl = Path(tmpdir) / "merged.jsonl"
+            merged_cit = (
+                "[1] First, A. (2020). Merged entry one. https://doi.org/10.1000/a "
+                "[2] Second, B. (2021). Merged entry two. https://doi.org/10.1000/b"
+            )
+            in_jsonl.write_text(
+                json.dumps({"id": "m1", "raw_citation": merged_cit}) + "\n",
+                encoding="utf-8",
+            )
+
+            out_unset = Path(tmpdir) / "out_unset"
+            summary_unset = hf_job_runner.run_from_env(
+                {
+                    "TASK": "parse",
+                    "CONFIG_PATH": str(cfg_yaml),
+                    "INPUT_SOURCE": str(in_jsonl),
+                    "OUTPUT_DIR": str(out_unset),
+                },
+                install_signals=False,
+                parse_engine=_MockParseEngine(),
+            )
+            self.assertEqual(summary_unset["num_citations"], 2)
+
+            out_override = Path(tmpdir) / "out_override"
+            summary_override = hf_job_runner.run_from_env(
+                {
+                    "TASK": "parse",
+                    "CONFIG_PATH": str(cfg_yaml),
+                    "INPUT_SOURCE": str(in_jsonl),
+                    "OUTPUT_DIR": str(out_override),
+                    "PRESPLIT_MERGED": "false",
+                },
+                install_signals=False,
+                parse_engine=_MockParseEngine(),
+            )
+            self.assertEqual(summary_override["num_citations"], 1)
+
+    def test_stage0_spawn_pool_extracts_multiple_pdfs_when_fitz_installed(self) -> None:
+        try:
+            import fitz  # type: ignore
+        except ImportError:
+            self.skipTest("PyMuPDF (fitz) not installed")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_paths: list[Path] = []
+            for idx in range(4):
+                p = Path(tmpdir) / f"doc_{idx}.pdf"
+                doc = fitz.open()
+                pg = doc.new_page()
+                pg.insert_text(
+                    (72, 72),
+                    f"Discussion {idx}.\n\nReferences\n\n[1] Smith, J. (2020). Paper {idx}.\n\n[2] Doe, A. (2021). Paper {idx}.",
+                )
+                doc.save(str(p))
+                doc.close()
+                pdf_paths.append(p)
+
+            cfg = PipelineConfig().with_overrides(pdf_chunk_size=2, pdf_workers=2)
+            results = segment_references(pdf_paths, config=cfg, engine=_MockSegEngine())
+            self.assertEqual(len(results), 4)
+            self.assertTrue(all(r.num_blocks >= 1 for r in results))
+
+    def test_super_chunk_docs_override_and_hf_job_runner_wiring(self) -> None:
+        h200_1 = [GPUInfo(0, "NVIDIA H200", 141_000, (9, 0))]
+        base_docs = _sample_docs()
+        docs_4 = [
+            DocumentInput(doc_id=f"sc{i}", blocks=base_docs[i % 2].blocks)
+            for i in range(4)
+        ]
+
+        class _FakeProc:
+            def __init__(self, port: int) -> None:
+                self.port = port
+                self.pid = 81000 + port
+
+            def poll(self) -> int | None:
+                return None
+
+        class _FakeHTTPClient:
+            def __init__(self, base_url: str, model_id: str, **kwargs: Any) -> None:
+                self.base_url = base_url
+                self.model_id = model_id
+
+            def generate_batch_with_retry(
+                self,
+                items: Sequence[tuple[str, str]],
+                *,
+                task: str,
+                **kwargs: Any,
+            ) -> list[GenerationOutput]:
+                outs: list[GenerationOutput] = []
+                for _sys_p, user_p in items:
+                    if task == "segmentation":
+                        if "No references cited" in user_p:
+                            txt = json.dumps({"start": None, "end": None, "ref_starts": []})
+                        else:
+                            txt = json.dumps({"start": 2, "end": 4, "ref_starts": [2, 4]})
+                    else:
+                        txt = json.dumps(
+                            {
+                                "authors": [{"surname": "Author", "given_names": "A."}],
+                                "collab": None,
+                                "article_title": user_p[:30],
+                                "source": "Journal",
+                                "year": "2023",
+                                "volume": "1",
+                                "issue": None,
+                                "fpage": "1",
+                                "lpage": "5",
+                                "doi": None,
+                                "pmid": None,
+                                "publication_type": "journal",
+                            }
+                        )
+                    outs.append(GenerationOutput(text=txt, output_tokens=20))
+                return outs
+
+            def close(self) -> None:
+                return
+
+        timeline: list[str] = []
+
+        def _mock_launch(model_cfg: Any, **kwargs: Any) -> Any:
+            timeline.append(f"launch:{kwargs['port']}")
+            return _FakeProc(kwargs["port"])
+
+        def _mock_shutdown(proc: Any, **kwargs: Any) -> None:
+            timeline.append(f"shutdown:{proc.port}")
+
+        with (
+            patch("citation_reference_inference.pipeline.detect_gpus", return_value=h200_1),
+            patch("citation_reference_inference.pipeline.get_physical_gpu_ids", return_value=[0]),
+            patch("citation_reference_inference.pipeline.launch_vllm_server", side_effect=_mock_launch),
+            patch("citation_reference_inference.pipeline.wait_for_server"),
+            patch("citation_reference_inference.pipeline.shutdown_server", side_effect=_mock_shutdown),
+            patch("citation_reference_inference.pipeline.OpenAIVLLMClient", _FakeHTTPClient),
+        ):
+            results = run_pipeline(
+                docs_4,
+                backend="server",
+                dual_resident=False,
+                pdf_chunk_size=1,
+                super_chunk_docs=2,
+            )
+
+        self.assertEqual([r.doc_id for r in results], ["sc0", "sc1", "sc2", "sc3"])
+        self.assertEqual(
+            timeline,
+            [
+                "launch:8100",
+                "shutdown:8100",
+                "launch:8101",
+                "shutdown:8101",
+                "launch:8100",
+                "shutdown:8100",
+                "launch:8101",
+                "shutdown:8101",
+            ],
+        )
+
+        # HF Jobs runner forwards SUPER_CHUNK_DOCS to run_pipeline when set and None when unset.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("citation_reference_inference.hf_jobs.hf_job_runner.run_pipeline", return_value=[]) as mock_rp:
+                hf_job_runner.run_from_env(
+                    {
+                        "TASK": "pipeline",
+                        "INPUT_SOURCE": tmpdir,
+                        "OUTPUT_DIR": str(Path(tmpdir) / "out1"),
+                        "SUPER_CHUNK_DOCS": "125",
+                    },
+                    install_signals=False,
+                )
+            self.assertEqual(mock_rp.call_args.kwargs["super_chunk_docs"], 125)
+
+            with patch("citation_reference_inference.hf_jobs.hf_job_runner.run_pipeline", return_value=[]) as mock_rp2:
+                hf_job_runner.run_from_env(
+                    {
+                        "TASK": "pipeline",
+                        "INPUT_SOURCE": tmpdir,
+                        "OUTPUT_DIR": str(Path(tmpdir) / "out2"),
+                    },
+                    install_signals=False,
+                )
+            self.assertIsNone(mock_rp2.call_args.kwargs["super_chunk_docs"])
+
+    def test_clone_parsed_citation_schema_invalid_and_doc_completion_ordinal_check(self) -> None:
+        invalid_nested: dict[str, Any] = {
+            "authors": [{"surname": "Smith", "given_names": "J.", "nested": {"tags": ["a", "b"]}}],
+            "extra_nested": {"items": [{"k": [1, 2]}]},
+            "publication_type": "journal",
+        }
+        clone_a = _clone_parsed_citation(invalid_nested)
+        clone_b = _clone_parsed_citation(invalid_nested)
+        clone_a["authors"][0]["nested"]["tags"].append("mutated")
+        clone_a["extra_nested"]["items"][0]["k"].append(99)
+        self.assertEqual(invalid_nested["authors"][0]["nested"]["tags"], ["a", "b"])
+        self.assertEqual(invalid_nested["extra_nested"]["items"][0]["k"], [1, 2])
+        self.assertEqual(clone_b["authors"][0]["nested"]["tags"], ["a", "b"])
+        self.assertEqual(clone_b["extra_nested"]["items"][0]["k"], [1, 2])
+
+        class _InvalidNestedEngine:
+            def generate_with_retry(self, prompts: Sequence[str], **kwargs: Any) -> list[GenerationOutput]:
+                return [GenerationOutput(text=json.dumps(invalid_nested), output_tokens=12) for _ in prompts]
+
+        dup_res = parse_citations(
+            ["Same citation", "Same citation"],
+            engine=_InvalidNestedEngine(),
+            selective_guided_retry=False,
+        )
+        self.assertEqual(len(dup_res), 2)
+        assert dup_res[0].parsed is not None and dup_res[1].parsed is not None
+        dup_res[0].parsed["extra_nested"]["items"][0]["k"].append(777)
+        self.assertEqual(dup_res[1].parsed["extra_nested"]["items"][0]["k"], [1, 2])
+
+        # DocCompletionStream._resolve_ordinal verifies doc_id match before trusting _doc_ordinal.
+        seg_a = SegmentationResult("doc_a", None, 4, 1, 1, 2, [1], [], True)
+        seg_b = SegmentationResult("doc_b", None, 4, 1, 1, 2, [1], [], True)
+        cit_b = CitationInput(
+            citation_id="doc_b::ref_0000",
+            raw_citation="Ref B",
+            metadata={"doc_id": "doc_b", "_doc_ordinal": 0},  # Points to doc_a, must fall back to doc_b (ordinal 1).
+        )
+        stream = DocCompletionStream([seg_a, seg_b], [(cit_b, None)])
+        self.assertEqual(stream._resolve_ordinal({"_doc_ordinal": 0}, "doc_b"), 1)
+        ready_first = stream.drain_ready()
+        self.assertEqual([d.doc_id for d in ready_first], ["doc_a"])
+        parsed_b = ParsedCitationResult(
+            citation_id="doc_b::ref_0000",
+            raw_citation="Ref B",
+            parsed=None,
+            raw_output="{}",
+            valid_json=True,
+            schema_valid=False,
+            doc_id="doc_b",
+            metadata={"doc_id": "doc_b", "_doc_ordinal": 0},
+        )
+        ready_second = stream.absorb_batch([parsed_b])
+        self.assertEqual([d.doc_id for d in ready_second], ["doc_b"])
+        self.assertEqual(len(ready_second[0].citations), 1)
+
+    def test_split_gpu_pipeline_teardown_cancels_and_joins_stage1_thread(self) -> None:
+        h200_2 = [
+            GPUInfo(0, "NVIDIA H200", 141_000, (9, 0)),
+            GPUInfo(1, "NVIDIA H200", 141_000, (9, 0)),
+        ]
+        base_docs = _sample_docs()
+        docs_2 = [
+            DocumentInput(doc_id="p0", blocks=base_docs[0].blocks),
+            DocumentInput(doc_id="p1", blocks=base_docs[0].blocks),
+        ]
+        s1_chunk2_started = threading.Event()
+        release_s0 = threading.Event()
+        seg_calls: list[int] = []
+        closed_stages: list[str] = []
+
+        class _BoomSplitDP:
+            def __init__(self, stage_cfg: Any, **kwargs: Any) -> None:
+                self.stage = stage_cfg.stage
+
+            def wait_ready(self) -> None:
+                return
+
+            def generate_chat_with_retry(
+                self,
+                system_prompt: str,
+                user_contents: Sequence[str],
+                **kwargs: Any,
+            ) -> list[GenerationOutput]:
+                if self.stage == "segmentation":
+                    seg_calls.append(len(user_contents))
+                    return [
+                        GenerationOutput(
+                            text=json.dumps({"start": 2, "end": 4, "ref_starts": [2, 4]}),
+                            output_tokens=16,
+                        )
+                        for _ in user_contents
+                    ]
+                # Wait until Stage 1 chunk 2 enters Stage 0 resolution, then fail Stage 2.
+                s1_chunk2_started.wait(timeout=5.0)
+                raise RuntimeError("simulated Stage 2 failure")
+
+            def close(self) -> None:
+                closed_stages.append(self.stage)
+                if self.stage == "segmentation":
+                    release_s0.set()
+
+        class _FakeStage0Pool:
+            def submit(self, fn: Any, arg: Any) -> Any:
+                return None
+
+            def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+                release_s0.set()
+
+        resolve_count = 0
+
+        def _fake_resolve(handles: Any) -> list[list[VisualBlock]]:
+            nonlocal resolve_count
+            resolve_count += 1
+            if resolve_count == 2:
+                s1_chunk2_started.set()
+                release_s0.wait(timeout=5.0)
+            return list(handles)
+
+        with (
+            patch("citation_reference_inference.pipeline.detect_gpus", return_value=h200_2),
+            patch("citation_reference_inference.pipeline.get_physical_gpu_ids", return_value=[0, 1]),
+            patch("citation_reference_inference.pipeline.DataParallelOfflineEngine", _BoomSplitDP),
+            patch("citation_reference_inference.pipeline._create_stage0_pool", return_value=_FakeStage0Pool()),
+            patch("citation_reference_inference.pipeline._resolve_stage0_chunk", side_effect=_fake_resolve),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated Stage 2 failure"):
+                run_pipeline(docs_2, backend="offline", pdf_chunk_size=1)
+
+        # Stage 1 chunk 2 returned early after s1_cancel without calling active_seg.
+        self.assertEqual(len(seg_calls), 1)
+        self.assertIn("segmentation", closed_stages)
+        self.assertIn("citation", closed_stages)
+        alive_s1_threads = [t for t in threading.enumerate() if t.name.startswith("stage1-seg") and t.is_alive()]
+        self.assertEqual(alive_s1_threads, [])
 
 
 if __name__ == "__main__":

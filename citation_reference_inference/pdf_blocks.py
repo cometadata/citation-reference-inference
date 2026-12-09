@@ -6,11 +6,14 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 PROMPT_OVERHEAD_TOKENS = 320
 
-_ASCII_PUNCT_NL_RE = re.compile(r"[\n\r!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~]")
+_NON_ASCII_BYTES = bytes(range(128, 256))
+_ASCII_DIGIT_BYTES = b"0123456789"
+_ASCII_PUNCT_NL_BYTES = b"\n\r!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+_FITZ_MODULE: Any | None = None
 
 _RUNNING_HEADER_RE = re.compile(
     r"^(?:"
@@ -158,7 +161,7 @@ _POST_URL_EXCLUDED_WORDS = frozenset(
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VisualBlock:
     """Single PyMuPDF text block with global index, page number, and bounding box."""
 
@@ -166,6 +169,30 @@ class VisualBlock:
     page: int
     bbox: tuple[float, float, float, float]
     text: str
+
+
+def _get_fitz() -> Any:
+    """Lazily import and cache the PyMuPDF module."""
+    global _FITZ_MODULE
+    if _FITZ_MODULE is None:
+        try:
+            import pymupdf as fitz_mod  # type: ignore
+        except ImportError:
+            try:
+                import fitz as fitz_mod  # type: ignore
+            except ImportError as exc:
+                raise ImportError(
+                    "PyMuPDF (pymupdf) is required to extract visual blocks from PDFs. "
+                    "Install with: pip install pymupdf"
+                ) from exc
+        _FITZ_MODULE = fitz_mod
+    return _FITZ_MODULE
+
+
+def _extract_back_matter_task(task: tuple[str, float]) -> list[VisualBlock]:
+    """Top-level picklable worker entry point for spawned Stage 0 PDF extraction."""
+    pdf_path, back_fraction = task
+    return extract_back_matter_blocks(pdf_path, back_fraction=back_fraction)
 
 
 def _normalize_block_text(raw_text: str) -> str:
@@ -183,13 +210,7 @@ def extract_back_matter_blocks(
     if not (0.0 < back_fraction <= 1.0):
         raise ValueError(f"back_fraction must be in (0.0, 1.0], got {back_fraction!r}")
 
-    try:
-        import fitz  # type: ignore
-    except ImportError as exc:
-        raise ImportError(
-            "PyMuPDF (pymupdf) is required to extract visual blocks from PDFs. "
-            "Install with: pip install pymupdf"
-        ) from exc
+    fitz = _get_fitz()
 
     if isinstance(pdf_path_or_bytes, (bytes, bytearray)):
         doc = fitz.open(stream=bytes(pdf_path_or_bytes), filetype="pdf")
@@ -293,17 +314,19 @@ def _estimate_body_tokens(text: str, tokenizer: Any | None = None) -> int:
         except TypeError:
             return len(tokenizer.encode(text))
 
-    utf8_len = len(text.encode("utf-8"))
+    raw = text.encode("utf-8")
+    utf8_len = len(raw)
     if utf8_len == len(text):
-        ascii_text = text
+        ascii_bytes = raw
         non_ascii_bytes = 0
     else:
-        ascii_text = text.encode("ascii", "ignore").decode("ascii")
-        non_ascii_bytes = utf8_len - len(ascii_text)
+        ascii_bytes = raw.translate(None, _NON_ASCII_BYTES)
+        non_ascii_bytes = utf8_len - len(ascii_bytes)
 
-    ascii_digits = sum(ascii_text.count(d) for d in "0123456789")
-    ascii_punct_or_nl = len(ascii_text) - len(_ASCII_PUNCT_NL_RE.sub("", ascii_text))
-    ascii_other = max(0, len(ascii_text) - ascii_digits - ascii_punct_or_nl)
+    ascii_len = len(ascii_bytes)
+    ascii_digits = ascii_len - len(ascii_bytes.translate(None, _ASCII_DIGIT_BYTES))
+    ascii_punct_or_nl = ascii_len - len(ascii_bytes.translate(None, _ASCII_PUNCT_NL_BYTES))
+    ascii_other = max(0, ascii_len - ascii_digits - ascii_punct_or_nl)
 
     qwen_est = int(
         math.ceil(
@@ -323,14 +346,14 @@ def estimate_tokens(text: str, tokenizer: Any | None = None) -> int:
     return _estimate_body_tokens(text, tokenizer=tokenizer) + PROMPT_OVERHEAD_TOKENS
 
 
-def build_sliding_windows(
+def build_sliding_windows_with_text(
     blocks: Sequence[VisualBlock],
     max_window_tokens: int = 14500,
     overlap_blocks: int = 30,
     *,
     tokenizer: Any | None = None,
-) -> list[list[VisualBlock]]:
-    """Slice long visual block sequences into overlapping windows within max_window_tokens."""
+) -> tuple[list[list[VisualBlock]], list[str]]:
+    """Slice long visual block sequences into overlapping windows and return formatted prompt text."""
     if max_window_tokens <= PROMPT_OVERHEAD_TOKENS:
         raise ValueError(
             f"max_window_tokens must exceed {PROMPT_OVERHEAD_TOKENS}, got {max_window_tokens!r}"
@@ -338,20 +361,44 @@ def build_sliding_windows(
     if overlap_blocks < 0:
         raise ValueError(f"overlap_blocks must be >= 0, got {overlap_blocks!r}")
     if not blocks:
-        return []
+        return [], []
 
     block_list = list(blocks)
     full_text = format_numbered_blocks(block_list)
-    if estimate_tokens(full_text, tokenizer=tokenizer) <= max_window_tokens:
-        return [block_list]
+    if (
+        len(full_text.encode("utf-8")) + PROMPT_OVERHEAD_TOKENS <= max_window_tokens
+        or estimate_tokens(full_text, tokenizer=tokenizer) <= max_window_tokens
+    ):
+        return [block_list], [full_text]
 
     body_budget = max_window_tokens - PROMPT_OVERHEAD_TOKENS
-    block_costs = [
-        _estimate_body_tokens(f"[{i}] {blk.text}\n", tokenizer=tokenizer) + 1
-        for i, blk in enumerate(block_list)
-    ]
+    lines = [f"[{i}] {blk.text}\n" for i, blk in enumerate(block_list)]
+    block_costs: list[int] | None = None
+    if tokenizer is not None and callable(tokenizer):
+        try:
+            batch = tokenizer(
+                lines,
+                add_special_tokens=False,
+                return_attention_mask=False,
+            )
+            batch_ids = (
+                batch["input_ids"]
+                if isinstance(batch, Mapping)
+                else getattr(batch, "input_ids", None)
+            )
+            if isinstance(batch_ids, (list, tuple)) and len(batch_ids) == len(lines):
+                block_costs = [len(ids) + 1 for ids in batch_ids]
+        except Exception:
+            block_costs = None
+
+    if block_costs is None:
+        block_costs = [
+            _estimate_body_tokens(line, tokenizer=tokenizer) + 1
+            for line in lines
+        ]
 
     windows: list[list[VisualBlock]] = []
+    window_texts: list[str] = []
     n = len(block_list)
     pos = 0
     while pos < n:
@@ -366,7 +413,8 @@ def build_sliding_windows(
             end += 1
 
         win_slice = list(block_list[pos:end])
-        if len(win_slice) == 1 and estimate_tokens(format_numbered_blocks(win_slice), tokenizer=tokenizer) > max_window_tokens:
+        win_text = format_numbered_blocks(win_slice)
+        if len(win_slice) == 1 and estimate_tokens(win_text, tokenizer=tokenizer) > max_window_tokens:
             blk = win_slice[0]
             capped_text = _truncate_text_to_token_budget(
                 blk.text,
@@ -382,8 +430,10 @@ def build_sliding_windows(
                     text=capped_text,
                 )
             ]
+            win_text = format_numbered_blocks(win_slice)
 
         windows.append(win_slice)
+        window_texts.append(win_text)
         if end >= n:
             break
 
@@ -397,6 +447,23 @@ def build_sliding_windows(
             acc_back += block_costs[cand_pos]
         pos = cand_pos
 
+    return windows, window_texts
+
+
+def build_sliding_windows(
+    blocks: Sequence[VisualBlock],
+    max_window_tokens: int = 14500,
+    overlap_blocks: int = 30,
+    *,
+    tokenizer: Any | None = None,
+) -> list[list[VisualBlock]]:
+    """Slice long visual block sequences into overlapping windows within max_window_tokens."""
+    windows, _ = build_sliding_windows_with_text(
+        blocks,
+        max_window_tokens=max_window_tokens,
+        overlap_blocks=overlap_blocks,
+        tokenizer=tokenizer,
+    )
     return windows
 
 

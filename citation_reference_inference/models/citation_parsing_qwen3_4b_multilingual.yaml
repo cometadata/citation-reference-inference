@@ -11,3 +11,4 @@ kv_cache_dtype: auto
 enable_prefix_caching: true
 enable_chunked_prefill: true
 length_sort: true
+tuning_profile: throughput

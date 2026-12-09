@@ -15,6 +15,7 @@ segmentation:
   length_sort: true
   prompt_variant: default
   back_fraction: 0.65
+  tuning_profile: throughput
 citation:
   model_id: cometadata/citation-parsing-qwen3-4b-multilingual
   stage: citation
@@ -29,6 +30,7 @@ citation:
   enable_prefix_caching: true
   enable_chunked_prefill: true
   length_sort: true
+  tuning_profile: throughput
 mitigations:
   sliding_window_overlap_blocks: 30
   sliding_window_max_tokens: 14500
@@ -38,10 +40,11 @@ mitigations:
 execution:
   backend: offline
   pdf_chunk_size: 500
+  super_chunk_docs: 2500
   shard_size: 50000
-  batch_size: 4096
+  batch_size: 16384
   dual_resident: false
-  max_concurrency: 64
+  max_concurrency: 512
   request_timeout_s: 120.0
   max_retries: 3
   resume: true

@@ -238,6 +238,7 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             _, kwargs = mock_pipe.call_args
             self.assertIsNone(kwargs["pdf_chunk_size"])
+            self.assertIsNone(kwargs["super_chunk_docs"])
             self.assertIsNone(kwargs["shard_size"])
             self.assertIsNone(kwargs["window_max_tokens"])
             self.assertIsNone(kwargs["overlap_blocks"])
@@ -284,6 +285,8 @@ class TestCLI(unittest.TestCase):
                         "--public",
                         "--pdf-chunk-size",
                         "250",
+                        "--super-chunk-docs",
+                        "600",
                         "--shard-size",
                         "10000",
                         "--dual-resident",
@@ -295,6 +298,7 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(kwargs["hf_repo"], "org/repo")
         self.assertFalse(kwargs["private"])
         self.assertEqual(kwargs["pdf_chunk_size"], 250)
+        self.assertEqual(kwargs["super_chunk_docs"], 600)
         self.assertEqual(kwargs["shard_size"], 10000)
         self.assertTrue(kwargs["dual_resident"])
         self.assertTrue(kwargs["presplit_merged"])

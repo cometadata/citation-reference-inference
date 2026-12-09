@@ -6,9 +6,33 @@ from dataclasses import dataclass
 import logging
 import os
 import subprocess
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from .config import StageModelConfig
 
 logger = logging.getLogger(__name__)
+
+_THROUGHPUT_CUDAGRAPH_LADDER: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256,
+    384,
+    512,
+    768,
+    1024,
+    1536,
+    2048,
+)
 
 
 @dataclass(frozen=True)
@@ -183,12 +207,21 @@ def get_physical_gpu_ids(
     return [g.index for g in detected]
 
 
+def _build_throughput_compilation_config(max_num_seqs: int) -> dict[str, Any]:
+    cg_max = min(int(max_num_seqs), 2048)
+    return {
+        "max_cudagraph_capture_size": cg_max,
+        "cudagraph_capture_sizes": [s for s in _THROUGHPUT_CUDAGRAPH_LADDER if s <= cg_max],
+    }
+
+
 def recommend_vllm_kwargs(
     gpus: Sequence[GPUInfo],
     stage: str,
     precision: str = "auto",
     *,
     max_model_len: int | None = None,
+    tuning_profile: str = "standard",
 ) -> dict[str, Any]:
     """Select empirically tuned vLLM engine kwargs for the target GPU tier and stage."""
     if stage not in ("segmentation", "citation"):
@@ -200,10 +233,21 @@ def recommend_vllm_kwargs(
     if norm_prec not in ("auto", "fp8", "bf16"):
         raise ValueError(f"precision must be 'auto', 'fp8', or 'bf16', got {precision!r}")
 
+    if not isinstance(tuning_profile, str):
+        raise ValueError(
+            f"tuning_profile must be 'standard' or 'throughput', got {tuning_profile!r}"
+        )
+    norm_profile = tuning_profile.strip().lower()
+    if norm_profile not in ("standard", "throughput"):
+        raise ValueError(
+            f"tuning_profile must be 'standard' or 'throughput', got {tuning_profile!r}"
+        )
+
     resolved_max_len = (
         max_model_len if max_model_len is not None else (16384 if stage == "segmentation" else 2048)
     )
 
+    min_cc: tuple[int, int] | None = None
     if gpus:
         min_cc = min(g.compute_capability for g in gpus)
         min_vram_mb = min(g.vram_mb for g in gpus)
@@ -218,18 +262,37 @@ def recommend_vllm_kwargs(
         min_vram_mb = 24_000
         use_fp8 = norm_prec == "fp8"
 
-    if min_vram_mb >= 75_000:
-        gpu_memory_utilization = 0.92
-        max_num_seqs = (1024 if use_fp8 else 512) if stage == "citation" else 256
-        max_num_batched_tokens = 32768 if use_fp8 else 16384
-    elif min_vram_mb >= 38_000:
-        gpu_memory_utilization = 0.92
-        max_num_seqs = 512 if stage == "citation" else 128
-        max_num_batched_tokens = 16384
+    if norm_profile == "standard":
+        if min_vram_mb >= 75_000:
+            gpu_memory_utilization = 0.92
+            max_num_seqs = (1024 if use_fp8 else 512) if stage == "citation" else 256
+            max_num_batched_tokens = 32768 if use_fp8 else 16384
+        elif min_vram_mb >= 38_000:
+            gpu_memory_utilization = 0.92
+            max_num_seqs = 512 if stage == "citation" else 128
+            max_num_batched_tokens = 16384
+        else:
+            gpu_memory_utilization = 0.88
+            max_num_seqs = 256 if stage == "citation" else 64
+            max_num_batched_tokens = 8192
     else:
-        gpu_memory_utilization = 0.88
-        max_num_seqs = 256 if stage == "citation" else 64
-        max_num_batched_tokens = 8192
+        if min_vram_mb >= 75_000:
+            gpu_memory_utilization = 0.92
+            if stage == "citation":
+                max_num_seqs = (
+                    2048 if (use_fp8 and min_vram_mb >= 90_000) else (1536 if use_fp8 else 1024)
+                )
+            else:
+                max_num_seqs = 256
+            max_num_batched_tokens = 65536 if use_fp8 else 32768
+        elif min_vram_mb >= 38_000:
+            gpu_memory_utilization = 0.92
+            max_num_seqs = (1024 if use_fp8 else 512) if stage == "citation" else 128
+            max_num_batched_tokens = 32768 if use_fp8 else 16384
+        else:
+            gpu_memory_utilization = 0.88
+            max_num_seqs = (512 if use_fp8 else 256) if stage == "citation" else 64
+            max_num_batched_tokens = 16384 if use_fp8 else 8192
 
     kwargs: dict[str, Any] = {
         "dtype": "bfloat16",
@@ -245,6 +308,83 @@ def recommend_vllm_kwargs(
         kwargs["kv_cache_dtype"] = "fp8"
     else:
         kwargs["kv_cache_dtype"] = "auto"
+
+    if norm_profile == "throughput":
+        kwargs["block_size"] = 16
+        kwargs["async_scheduling"] = True
+        kwargs["disable_log_stats"] = True
+        kwargs["compilation_config"] = _build_throughput_compilation_config(max_num_seqs)
+        # Keep segmentation on default FlashAttention for higher JSON/ref_starts fidelity and faster boot.
+        if stage == "citation" and min_cc is not None and min_cc >= (8, 9):
+            kwargs["attention_backend"] = "FLASHINFER"
+
+    return kwargs
+
+
+def resolve_stage_vllm_kwargs(
+    stage_cfg: StageModelConfig,
+    gpus: Sequence[GPUInfo],
+    *,
+    precision_override: str | None = None,
+) -> dict[str, Any]:
+    """Resolve effective vLLM engine kwargs for a stage config and target GPUs."""
+    kwargs = recommend_vllm_kwargs(
+        gpus,
+        stage_cfg.stage,
+        precision=precision_override or stage_cfg.resolve_precision(),
+        max_model_len=stage_cfg.max_model_len,
+        tuning_profile=stage_cfg.tuning_profile,
+    )
+    kwargs["enable_prefix_caching"] = stage_cfg.enable_prefix_caching
+    kwargs["enable_chunked_prefill"] = stage_cfg.enable_chunked_prefill
+
+    if stage_cfg.gpu_memory_utilization is not None:
+        kwargs["gpu_memory_utilization"] = stage_cfg.gpu_memory_utilization
+    if stage_cfg.max_num_seqs is not None:
+        kwargs["max_num_seqs"] = stage_cfg.max_num_seqs
+    if stage_cfg.max_num_batched_tokens is not None:
+        kwargs["max_num_batched_tokens"] = stage_cfg.max_num_batched_tokens
+    if stage_cfg.block_size is not None:
+        kwargs["block_size"] = stage_cfg.block_size
+    if stage_cfg.attention_backend is not None:
+        kwargs["attention_backend"] = stage_cfg.attention_backend
+    if stage_cfg.async_scheduling is not None:
+        kwargs["async_scheduling"] = stage_cfg.async_scheduling
+
+    if (
+        stage_cfg.gpu_memory_utilization is not None
+        and stage_cfg.gpu_memory_utilization <= 0.50
+        and stage_cfg.max_num_seqs is None
+        and gpus
+        and min(g.vram_mb for g in gpus) < 75_000
+    ):
+        kwargs["max_num_seqs"] = max(64, int(kwargs["max_num_seqs"]) // 2)
+        if stage_cfg.max_num_batched_tokens is None:
+            kwargs["max_num_batched_tokens"] = max(
+                8192, int(kwargs["max_num_batched_tokens"]) // 2
+            )
+
+    if stage_cfg.kv_cache_dtype == "bf16":
+        kwargs["kv_cache_dtype"] = "auto"
+    elif stage_cfg.kv_cache_dtype == "fp8":
+        if not gpus or all(g.supports_fp8 for g in gpus):
+            kwargs["kv_cache_dtype"] = "fp8"
+        else:
+            logger.warning(
+                "Requested kv_cache_dtype=fp8 on GPUs without native FP8 support; using auto."
+            )
+            kwargs["kv_cache_dtype"] = "auto"
+
+    if stage_cfg.speculative_method is not None:
+        kwargs["speculative_config"] = {
+            "method": stage_cfg.speculative_method,
+            "num_speculative_tokens": stage_cfg.num_speculative_tokens or 5,
+        }
+
+    if "compilation_config" in kwargs:
+        comp_cfg = dict(kwargs["compilation_config"])
+        comp_cfg.update(_build_throughput_compilation_config(int(kwargs["max_num_seqs"])))
+        kwargs["compilation_config"] = comp_cfg
 
     return kwargs
 

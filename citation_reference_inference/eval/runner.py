@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import threading
 from typing import Any, Sequence
 
 from ..config import PipelineConfig, load_config
@@ -268,45 +270,68 @@ def run_evaluation(
         if overrides:
             cfg = cfg.with_overrides(**overrides)
 
-        if task in ("citation", "all"):
-            from ..pipeline import parse_citations
+        split_slices: list[tuple[str, list[dict[str, Any]], int, int]] = []
+        split_rows: dict[str, list[dict[str, Any]]] = {}
+        combined_inputs: list[CitationInput] = []
 
+        if task in ("citation", "all"):
             if resolved_dir is None:
                 raise RuntimeError("Evaluation dataset directory could not be resolved")
-            citation_report: dict[str, Any] = {}
+            split_files: list[tuple[str, Path]] = []
+            for split_name in splits:
+                split_file = resolved_dir / f"{split_name}.jsonl"
+                if not split_file.is_file():
+                    raise FileNotFoundError(f"Split file not found: {split_file}")
+                split_files.append((split_name, split_file))
+
+            for split_name, split_file in split_files:
+                rows = _load_jsonl(split_file)
+                split_rows[split_name] = rows
+                lo = len(combined_inputs)
+                for i, r in enumerate(rows):
+                    combined_inputs.append(
+                        CitationInput(
+                            citation_id=_first_id(
+                                r.get("id"),
+                                r.get("citation_id"),
+                                fallback=f"{split_name}_{i}",
+                            ),
+                            raw_citation=str(r["raw_citation"]),
+                        )
+                    )
+                split_slices.append((split_name, rows, lo, len(combined_inputs)))
+
+        eval_cancel = threading.Event()
+
+        def _run_citation_eval(active_parse_engine: Any | None) -> dict[str, Any]:
+            from ..pipeline import parse_citations
+
+            if eval_cancel.is_set():
+                return {}
             active_max_tokens = (
                 cfg.citation.retry_max_tokens
                 if cfg.mitigations.selective_guided_retry
                 else cfg.citation.first_pass_max_tokens
             )
-            for split_name in splits:
-                split_file = resolved_dir / f"{split_name}.jsonl"
-                if not split_file.is_file():
-                    raise FileNotFoundError(f"Split file not found: {split_file}")
-                rows = _load_jsonl(split_file)
-                inputs = [
-                    CitationInput(
-                        citation_id=_first_id(
-                            r.get("id"),
-                            r.get("citation_id"),
-                            fallback=f"{split_name}_{i}",
-                        ),
-                        raw_citation=str(r["raw_citation"]),
-                    )
-                    for i, r in enumerate(rows)
-                ]
-                parsed_results = parse_citations(
-                    inputs,
+            parsed_all = (
+                parse_citations(
+                    combined_inputs,
                     config=cfg,
                     backend=cfg.execution.backend,
                     base_url=parse_base_url or base_url or cfg.execution.parse_base_url,
                     precision=cfg.citation.resolve_precision(),
                     presplit_merged=False,
-                    engine=parse_engine,
+                    engine=active_parse_engine,
                 )
-                preds = [res.parsed for res in parsed_results]
-                tok_counts = [res.output_tokens for res in parsed_results]
-                finish_reasons = [res.finish_reason for res in parsed_results]
+                if combined_inputs
+                else []
+            )
+            citation_report: dict[str, Any] = {}
+            for split_name, rows, lo, hi in split_slices:
+                slice_results = parsed_all[lo:hi]
+                preds = [res.parsed for res in slice_results]
+                tok_counts = [res.output_tokens for res in slice_results]
+                finish_reasons = [res.finish_reason for res in slice_results]
                 citation_report[split_name] = evaluate_predictions(
                     rows,
                     preds,
@@ -315,21 +340,28 @@ def run_evaluation(
                     max_tokens=active_max_tokens,
                     compute_pop_weighted=(split_name == "ojs_test"),
                 )
-            report["citation"] = citation_report
+            return citation_report
 
-        if task in ("segmentation", "all"):
+        def _run_segmentation_eval(active_seg_engine: Any | None) -> dict[str, Any]:
             from ..pipeline import segment_references
 
+            if eval_cancel.is_set():
+                return {}
             citations_by_script: dict[str, list[str]] | None = None
-            try:
-                dir_for_synth = resolved_dir or resolve_eval_data_dir(dataset_dir)
-                ojs_rows = _load_jsonl(dir_for_synth / "ojs_test.jsonl")
+            ojs_rows = split_rows.get("ojs_test")
+            if ojs_rows is None:
+                try:
+                    dir_for_synth = resolved_dir or resolve_eval_data_dir(dataset_dir)
+                    ojs_rows = _load_jsonl(dir_for_synth / "ojs_test.jsonl")
+                except FileNotFoundError:
+                    ojs_rows = None
+            if ojs_rows is not None:
                 grouped: dict[str, list[str]] = defaultdict(list)
                 for row in ojs_rows:
-                    grouped[str(row.get("script") or "ascii_latin")].append(str(row["raw_citation"]))
+                    grouped[str(row.get("script") or "ascii_latin")].append(
+                        str(row["raw_citation"])
+                    )
                 citations_by_script = dict(grouped)
-            except FileNotFoundError:
-                citations_by_script = None
 
             synth_docs = build_synthetic_segmentation_eval(
                 citations_by_script,
@@ -338,13 +370,15 @@ def run_evaluation(
             doc_inputs = [
                 DocumentInput(doc_id=d["doc_id"], blocks=d["blocks"]) for d in synth_docs
             ]
+            if eval_cancel.is_set():
+                return {}
             seg_results = segment_references(
                 doc_inputs,
                 config=cfg,
                 backend=cfg.execution.backend,
                 base_url=seg_base_url or base_url or cfg.execution.seg_base_url,
                 precision=cfg.segmentation.resolve_precision(),
-                engine=seg_engine,
+                engine=active_seg_engine,
             )
             seg_preds = [
                 {"start": res.start, "end": res.end, "ref_starts": res.ref_starts}
@@ -352,7 +386,74 @@ def run_evaluation(
                 else None
                 for res in seg_results
             ]
-            report["segmentation"] = score_segmentation(seg_preds, [d["gold"] for d in synth_docs])
+            return score_segmentation(seg_preds, [d["gold"] for d in synth_docs])
+
+        ran_parallel = False
+        if (
+            task == "all"
+            and parse_engine is None
+            and seg_engine is None
+            and cfg.execution.backend == "offline"
+        ):
+            from ..gpu import detect_gpus, get_physical_gpu_ids, recommend_pipeline_gpu_split
+            from ..offline import DataParallelOfflineEngine
+
+            gpus = detect_gpus()
+            gpu_ids = get_physical_gpu_ids(gpus=gpus)
+            if len(gpu_ids) >= 2:
+                seg_idxs, _parse_idxs = recommend_pipeline_gpu_split(len(gpu_ids), gpus or None)
+                seg_n = len(seg_idxs)
+                seg_gpu_ids = gpu_ids[:seg_n]
+                parse_gpu_ids = gpu_ids[seg_n:]
+                seg_gpus = gpus[:seg_n] if gpus else []
+                parse_gpus = gpus[seg_n:] if gpus else []
+
+                seg_pool: DataParallelOfflineEngine | None = None
+                parse_pool: DataParallelOfflineEngine | None = None
+                eval_executor: ThreadPoolExecutor | None = None
+                try:
+                    seg_pool = DataParallelOfflineEngine(
+                        cfg.segmentation,
+                        gpu_ids=seg_gpu_ids,
+                        gpus=seg_gpus,
+                        force_spawn=True,
+                        wait_until_ready=False,
+                    )
+                    if combined_inputs:
+                        parse_pool = DataParallelOfflineEngine(
+                            cfg.citation,
+                            gpu_ids=parse_gpu_ids,
+                            gpus=parse_gpus,
+                            force_spawn=True,
+                            wait_until_ready=False,
+                        )
+                    seg_pool.wait_ready()
+                    if parse_pool is not None:
+                        parse_pool.wait_ready()
+
+                    eval_executor = ThreadPoolExecutor(
+                        max_workers=2,
+                        thread_name_prefix="eval-parallel",
+                    )
+                    cit_fut = eval_executor.submit(_run_citation_eval, parse_pool)
+                    seg_fut = eval_executor.submit(_run_segmentation_eval, seg_pool)
+                    report["citation"] = cit_fut.result()
+                    report["segmentation"] = seg_fut.result()
+                    ran_parallel = True
+                finally:
+                    eval_cancel.set()
+                    if seg_pool is not None:
+                        seg_pool.close()
+                    if parse_pool is not None:
+                        parse_pool.close()
+                    if eval_executor is not None:
+                        eval_executor.shutdown(wait=True, cancel_futures=True)
+
+        if not ran_parallel:
+            if task in ("citation", "all"):
+                report["citation"] = _run_citation_eval(parse_engine)
+            if task in ("segmentation", "all"):
+                report["segmentation"] = _run_segmentation_eval(seg_engine)
 
     report["markdown"] = format_eval_markdown(report)
     if output_path is not None:

@@ -10,14 +10,17 @@ import logging
 import multiprocessing as mp
 import os
 import queue
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .config import StageModelConfig
-from .gpu import GPUInfo, detect_gpus, get_physical_gpu_ids, recommend_vllm_kwargs
+from .gpu import GPUInfo, detect_gpus, get_physical_gpu_ids, resolve_stage_vllm_kwargs
 from .prompts import (
     CITATION_JSON_SCHEMA,
+    CompiledChatTemplate,
     SEGMENTATION_JSON_SCHEMA,
+    format_qwen3_chat_prompts_batch,
     length_sort_items,
     parse_citation_json,
     parse_segmentation_json,
@@ -25,6 +28,22 @@ from .prompts import (
 )
 
 logger = logging.getLogger(__name__)
+
+_PERF_COMPAT_TRIGGER_KEYS: tuple[str, ...] = (
+    "attention_backend",
+    "compilation_config",
+    "async_scheduling",
+    "block_size",
+    "speculative_config",
+)
+_PERF_COMPAT_DROP_KEYS: tuple[str, ...] = (
+    "attention_backend",
+    "compilation_config",
+    "async_scheduling",
+    "disable_log_stats",
+    "block_size",
+    "speculative_config",
+)
 
 
 @dataclass
@@ -37,14 +56,71 @@ class GenerationOutput:
     finish_reason: str = "stop"
     retried_guided: bool = False
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state.pop("_parsed_cache", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+
+
+def get_cached_parse(
+    output: GenerationOutput,
+    *,
+    task: str,
+    num_blocks: int | None = None,
+) -> tuple[dict[str, Any] | None, bool, list[str]]:
+    """Parse and validate output.text at most once per (text, task, num_blocks)."""
+    cached = getattr(output, "_parsed_cache", None)
+    if (
+        cached is not None
+        and cached[0] is output.text
+        and cached[1] == task
+        and cached[2] == num_blocks
+    ):
+        return cached[3]
+
+    if task == "citation":
+        result = parse_citation_json(output.text)
+    elif task == "segmentation":
+        result = parse_segmentation_json(output.text, num_blocks=num_blocks)
+    else:
+        raise ValueError(f"Unsupported task for parse check: {task!r}")
+
+    object.__setattr__(output, "_parsed_cache", (output.text, task, num_blocks, result))
+    return result
+
+
+def _accepted_config_fields(config_cls: Any) -> set[str] | None:
+    if is_dataclass(config_cls):
+        return {f.name for f in dc_fields(config_cls)}
+    model_fields = getattr(config_cls, "model_fields", None)
+    if isinstance(model_fields, Mapping):
+        return set(model_fields.keys())
+    try:
+        target = config_cls.__init__ if inspect.isclass(config_cls) else config_cls
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return None
+    return {
+        name
+        for name, param in sig.parameters.items()
+        if name != "self"
+        and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    }
+
 
 def filter_vllm_engine_kwargs(
     llm_cls: Any,
     kwargs: Mapping[str, Any],
     *,
     engine_args_cls: Any | None = None,
+    compilation_config_cls: Any | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Filter engine kwargs against LLM.__init__ (and EngineArgs when VAR_KEYWORD is present)."""
+    """Filter engine kwargs against LLM.__init__, EngineArgs, and nested CompilationConfig."""
     target = llm_cls.__init__ if inspect.isclass(llm_cls) else llm_cls
     sig = inspect.signature(target)
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -56,6 +132,7 @@ def filter_vllm_engine_kwargs(
     }
 
     engine_args_inspected = False
+    ea_has_var_kw = False
     if has_var_kw:
         ea_cls = engine_args_cls
         if ea_cls is None and getattr(llm_cls, "__module__", "").startswith("vllm"):
@@ -75,27 +152,49 @@ def filter_vllm_engine_kwargs(
                 ea_has_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in ea_sig.parameters.values()
                 )
-                if ea_has_var_kw:
-                    return dict(kwargs), []
-                accepted.update(
-                    name
-                    for name, param in ea_sig.parameters.items()
-                    if name != "self"
-                    and param.kind
-                    not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-                )
-                engine_args_inspected = True
+                if not ea_has_var_kw:
+                    accepted.update(
+                        name
+                        for name, param in ea_sig.parameters.items()
+                        if name != "self"
+                        and param.kind
+                        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                    )
+                    engine_args_inspected = True
 
-    if has_var_kw and not engine_args_inspected:
-        return dict(kwargs), []
+    if has_var_kw and (ea_has_var_kw or not engine_args_inspected):
+        filtered = dict(kwargs)
+        dropped: list[str] = []
+    else:
+        filtered = {}
+        dropped = []
+        for key, val in kwargs.items():
+            if key in accepted:
+                filtered[key] = val
+            else:
+                dropped.append(key)
 
-    filtered: dict[str, Any] = {}
-    dropped: list[str] = []
-    for key, val in kwargs.items():
-        if key in accepted:
-            filtered[key] = val
-        else:
-            dropped.append(key)
+    raw_comp = filtered.get("compilation_config")
+    if isinstance(raw_comp, Mapping):
+        cc_cls = compilation_config_cls
+        if cc_cls is None and getattr(llm_cls, "__module__", "").startswith("vllm"):
+            try:
+                from vllm.config import CompilationConfig  # type: ignore
+
+                cc_cls = CompilationConfig
+            except Exception:
+                cc_cls = None
+        if cc_cls is not None:
+            accepted_cc = _accepted_config_fields(cc_cls)
+            if accepted_cc is not None:
+                kept_cc: dict[str, Any] = {}
+                for sub_key, sub_val in raw_comp.items():
+                    if sub_key in accepted_cc:
+                        kept_cc[sub_key] = sub_val
+                    else:
+                        dropped.append(f"compilation_config.{sub_key}")
+                filtered["compilation_config"] = kept_cc
+
     return filtered, dropped
 
 
@@ -253,16 +352,11 @@ def needs_guided_retry(
     """Return True when Pass 1 output failed schema validation or hit the token ceiling."""
     if output.finish_reason == "length":
         return True
-    if task == "citation":
-        parsed, is_valid, _ = parse_citation_json(output.text)
-        if parsed is None or not is_valid:
-            return True
-    elif task == "segmentation":
-        parsed, is_valid, _ = parse_segmentation_json(output.text, num_blocks=num_blocks)
-        if parsed is None or not is_valid:
-            return True
-    else:
+    if task not in ("citation", "segmentation"):
         raise ValueError(f"Unsupported task for retry check: {task!r}")
+    parsed, is_valid, _ = get_cached_parse(output, task=task, num_blocks=num_blocks)
+    if parsed is None or not is_valid:
+        return True
 
     if (
         output.finish_reason not in ("stop", "end_turn")
@@ -281,12 +375,9 @@ def _select_retry_output(
     num_blocks: int | None = None,
 ) -> GenerationOutput:
     """Keep Pass-1 parseable dict output when Pass-2 guided retry fails JSON decoding."""
-    if task == "citation":
-        p1_obj, _p1_ok, _ = parse_citation_json(pass1.text)
-        p2_obj, _p2_ok, _ = parse_citation_json(pass2.text)
-    else:
-        p1_obj, _p1_ok, _ = parse_segmentation_json(pass1.text, num_blocks=num_blocks)
-        p2_obj, _p2_ok, _ = parse_segmentation_json(pass2.text, num_blocks=num_blocks)
+    effective_task = "citation" if task == "citation" else "segmentation"
+    p1_obj, _p1_ok, _ = get_cached_parse(pass1, task=effective_task, num_blocks=num_blocks)
+    p2_obj, _p2_ok, _ = get_cached_parse(pass2, task=effective_task, num_blocks=num_blocks)
 
     if p2_obj is None and p1_obj is not None:
         pass1.retried_guided = True
@@ -322,31 +413,20 @@ def _extract_generation_output(raw_item: Any) -> GenerationOutput:
     return GenerationOutput(text=str(raw_item))
 
 
+def _resolve_tokens_prompt_cls() -> Any | None:
+    for mod_name in ("vllm.inputs", "vllm"):
+        try:
+            mod = __import__(mod_name, fromlist=["TokensPrompt"])
+            cls = getattr(mod, "TokensPrompt", None)
+            if cls is not None:
+                return cls
+        except Exception:
+            continue
+    return None
+
+
 def _build_engine_kwargs(stage_cfg: StageModelConfig, gpus: Sequence[GPUInfo]) -> dict[str, Any]:
-    kwargs = recommend_vllm_kwargs(
-        gpus,
-        stage_cfg.stage,
-        precision=stage_cfg.resolve_precision(),
-        max_model_len=stage_cfg.max_model_len,
-    )
-    kwargs["enable_prefix_caching"] = stage_cfg.enable_prefix_caching
-    kwargs["enable_chunked_prefill"] = stage_cfg.enable_chunked_prefill
-    if stage_cfg.gpu_memory_utilization is not None:
-        kwargs["gpu_memory_utilization"] = stage_cfg.gpu_memory_utilization
-    if stage_cfg.max_num_seqs is not None:
-        kwargs["max_num_seqs"] = stage_cfg.max_num_seqs
-    if stage_cfg.max_num_batched_tokens is not None:
-        kwargs["max_num_batched_tokens"] = stage_cfg.max_num_batched_tokens
-    if stage_cfg.kv_cache_dtype != "auto":
-        can_fp8_kv = all(g.supports_fp8 for g in gpus) if gpus else True
-        if stage_cfg.kv_cache_dtype == "fp8" and not can_fp8_kv:
-            logger.warning(
-                "Requested kv_cache_dtype=fp8 on GPUs without native FP8 support; using auto."
-            )
-            kwargs["kv_cache_dtype"] = "auto"
-        else:
-            kwargs["kv_cache_dtype"] = stage_cfg.kv_cache_dtype
-    return kwargs
+    return resolve_stage_vllm_kwargs(stage_cfg, gpus)
 
 
 class OfflineVLLMEngine:
@@ -374,7 +454,8 @@ class OfflineVLLMEngine:
         self._guided_decoding_cls = guided_decoding_cls
         self.tokenizer = tokenizer
         self._using_custom_backend = llm_cls is not None or llm_factory is not None
-        self._probe_on_init = (not self._using_custom_backend) if probe_on_init is None else probe_on_init
+        self._probe_on_init = False if probe_on_init is None else bool(probe_on_init)
+        self._compiled_templates: dict[str, CompiledChatTemplate] = {}
 
         self.init_metadata: dict[str, Any] = {
             "model_id": stage_cfg.model_id,
@@ -392,6 +473,21 @@ class OfflineVLLMEngine:
 
         return LLM
 
+    def _get_tokenizer(self) -> Any | None:
+        if self.tokenizer is not None:
+            return self.tokenizer
+        if not self._using_custom_backend and self.llm is not None:
+            getter = getattr(self.llm, "get_tokenizer", None)
+            if callable(getter):
+                try:
+                    tok = getter()
+                    if tok is not None:
+                        self.tokenizer = tok
+                        return tok
+                except Exception:
+                    return None
+        return None
+
     def _initialize_engine(self) -> Any:
         ctor = self._resolve_llm_constructor()
         primary = _build_engine_kwargs(self.stage_cfg, self.gpus)
@@ -402,11 +498,25 @@ class OfflineVLLMEngine:
             kv_alt["kv_cache_dtype"] = "auto"
             attempts.append(("kv_cache_auto_fallback", kv_alt))
 
+        if any(key in primary for key in _PERF_COMPAT_TRIGGER_KEYS):
+            perf_alt = dict(primary)
+            for key in _PERF_COMPAT_DROP_KEYS:
+                perf_alt.pop(key, None)
+            perf_alt["kv_cache_dtype"] = (
+                "fp8" if primary.get("kv_cache_dtype") == "fp8" else "auto"
+            )
+            attempts.append(("perf_compat_fallback", perf_alt))
+            if primary.get("kv_cache_dtype") == "fp8":
+                attempts.append(
+                    ("perf_compat_kv_auto_fallback", {**perf_alt, "kv_cache_dtype": "auto"})
+                )
+
         if primary.get("quantization") == "fp8" and self.stage_cfg.resolve_precision() == "auto":
             bf16_cfg = self.stage_cfg.with_overrides(
                 precision="bf16",
                 quantization="bf16",
                 kv_cache_dtype="auto",
+                tuning_profile="standard",
             )
             bf16_alt = _build_engine_kwargs(bf16_cfg, self.gpus)
             attempts.append(("bf16_precision_fallback", bf16_alt))
@@ -454,7 +564,7 @@ class OfflineVLLMEngine:
         ) from last_exc
 
     @staticmethod
-    def _invoke_generate(llm: Any, prompts: list[str], sampling_params: Any) -> list[Any]:
+    def _invoke_generate(llm: Any, prompts: list[Any], sampling_params: Any) -> list[Any]:
         gen_kwargs: dict[str, Any] = {}
         try:
             if "use_tqdm" in inspect.signature(llm.generate).parameters:
@@ -462,6 +572,33 @@ class OfflineVLLMEngine:
         except Exception:
             pass
         return list(llm.generate(prompts, sampling_params, **gen_kwargs))
+
+    def _generate_raw_items(
+        self,
+        items: Sequence[Any],
+        sampling_params: Any,
+        *,
+        length_sort: bool = True,
+        lengths: Sequence[int] | None = None,
+    ) -> list[GenerationOutput]:
+        if not items:
+            return []
+        item_list = list(items)
+        if length_sort and len(item_list) > 1:
+            if lengths is not None:
+                sorted_indices, inv_perm = length_sort_items(
+                    list(range(len(item_list))),
+                    key_fn=lambda idx: lengths[idx],
+                    descending=True,
+                )
+                sorted_items = [item_list[idx] for idx in sorted_indices]
+            else:
+                sorted_items, inv_perm = length_sort_items(item_list, len, descending=True)
+            raw_outputs = self._invoke_generate(self.llm, sorted_items, sampling_params)
+            restored = unsort_items(raw_outputs, inv_perm)
+        else:
+            restored = self._invoke_generate(self.llm, item_list, sampling_params)
+        return [_extract_generation_output(item) for item in restored]
 
     def generate_raw(
         self,
@@ -471,21 +608,13 @@ class OfflineVLLMEngine:
         length_sort: bool = True,
     ) -> list[GenerationOutput]:
         """Run a single generation pass with optional longest-first length sorting."""
-        if not prompts:
-            return []
-        prompt_list = list(prompts)
-        if length_sort and len(prompt_list) > 1:
-            sorted_prompts, inv_perm = length_sort_items(prompt_list, len, descending=True)
-            raw_outputs = self._invoke_generate(self.llm, sorted_prompts, sampling_params)
-            restored = unsort_items(raw_outputs, inv_perm)
-        else:
-            restored = self._invoke_generate(self.llm, prompt_list, sampling_params)
-        return [_extract_generation_output(item) for item in restored]
+        return self._generate_raw_items(prompts, sampling_params, length_sort=length_sort)
 
-    def generate_with_retry(
+    def _generate_two_pass(
         self,
-        prompts: Sequence[str],
+        items: Sequence[Any],
         *,
+        lengths: Sequence[int] | None = None,
         task: str | None = None,
         first_pass_max_tokens: int | None = None,
         retry_max_tokens: int | None = None,
@@ -493,8 +622,7 @@ class OfflineVLLMEngine:
         length_sort: bool | None = None,
         block_counts: Sequence[int | None] | None = None,
     ) -> list[GenerationOutput]:
-        """Run Pass 1 unconstrained greedy decoding and selectively retry invalid rows with guided JSON."""
-        if not prompts:
+        if not items:
             return []
 
         active_task = task or self.stage_cfg.stage
@@ -516,7 +644,12 @@ class OfflineVLLMEngine:
             json_schema=None,
             sampling_params_cls=self._sampling_params_cls,
         )
-        outputs = self.generate_raw(prompts, sp_pass1, length_sort=do_sort)
+        outputs = self._generate_raw_items(
+            items,
+            sp_pass1,
+            length_sort=do_sort,
+            lengths=lengths,
+        )
 
         if not selective_guided_retry:
             return outputs
@@ -544,8 +677,14 @@ class OfflineVLLMEngine:
             structured_outputs_cls=self._structured_outputs_cls,
             guided_decoding_cls=self._guided_decoding_cls,
         )
-        retry_prompts = [prompts[i] for i in retry_indices]
-        retried_outputs = self.generate_raw(retry_prompts, sp_pass2, length_sort=do_sort)
+        retry_items = [items[i] for i in retry_indices]
+        retry_lengths = [lengths[i] for i in retry_indices] if lengths is not None else None
+        retried_outputs = self._generate_raw_items(
+            retry_items,
+            sp_pass2,
+            length_sort=do_sort,
+            lengths=retry_lengths,
+        )
         for orig_idx, retried in zip(retry_indices, retried_outputs):
             num_blocks = block_counts[orig_idx] if block_counts is not None else None
             outputs[orig_idx] = _select_retry_output(
@@ -556,6 +695,99 @@ class OfflineVLLMEngine:
             )
 
         return outputs
+
+    def generate_with_retry(
+        self,
+        prompts: Sequence[str],
+        *,
+        task: str | None = None,
+        first_pass_max_tokens: int | None = None,
+        retry_max_tokens: int | None = None,
+        selective_guided_retry: bool = True,
+        length_sort: bool | None = None,
+        block_counts: Sequence[int | None] | None = None,
+    ) -> list[GenerationOutput]:
+        """Run Pass 1 unconstrained greedy decoding and selectively retry invalid rows with guided JSON."""
+        return self._generate_two_pass(
+            prompts,
+            lengths=None,
+            task=task,
+            first_pass_max_tokens=first_pass_max_tokens,
+            retry_max_tokens=retry_max_tokens,
+            selective_guided_retry=selective_guided_retry,
+            length_sort=length_sort,
+            block_counts=block_counts,
+        )
+
+    def generate_chat_with_retry(
+        self,
+        system_prompt: str,
+        user_contents: Sequence[str],
+        *,
+        task: str | None = None,
+        first_pass_max_tokens: int | None = None,
+        retry_max_tokens: int | None = None,
+        selective_guided_retry: bool = True,
+        length_sort: bool | None = None,
+        block_counts: Sequence[int | None] | None = None,
+    ) -> list[GenerationOutput]:
+        """Run two-pass generation from chat turns using pre-tokenized TokensPrompt on vLLM."""
+        if not user_contents:
+            return []
+
+        if not self._using_custom_backend:
+            tok = self._get_tokenizer()
+            if tok is not None:
+                token_id_lists: list[list[int]] | None = None
+                try:
+                    tmpl = self._compiled_templates.get(system_prompt)
+                    if tmpl is None:
+                        tmpl = CompiledChatTemplate(tok, system_prompt)
+                        self._compiled_templates[system_prompt] = tmpl
+                    token_id_lists = tmpl.encode_batch(user_contents)
+                except Exception as exc:
+                    logger.warning(
+                        "Pre-tokenization fallback to string prompts for %s: %s: %s",
+                        self.stage_cfg.model_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    token_id_lists = None
+
+                if token_id_lists is not None:
+                    tp_cls = _resolve_tokens_prompt_cls()
+                    if tp_cls is not None:
+                        token_prompts: list[Any] = [
+                            tp_cls(prompt_token_ids=ids) for ids in token_id_lists
+                        ]
+                    else:
+                        token_prompts = [{"prompt_token_ids": ids} for ids in token_id_lists]
+                    token_lengths = [len(ids) for ids in token_id_lists]
+                    return self._generate_two_pass(
+                        token_prompts,
+                        lengths=token_lengths,
+                        task=task,
+                        first_pass_max_tokens=first_pass_max_tokens,
+                        retry_max_tokens=retry_max_tokens,
+                        selective_guided_retry=selective_guided_retry,
+                        length_sort=length_sort,
+                        block_counts=block_counts,
+                    )
+
+        prompts = format_qwen3_chat_prompts_batch(
+            system_prompt,
+            user_contents,
+            tokenizer=self.tokenizer,
+        )
+        return self.generate_with_retry(
+            prompts,
+            task=task,
+            first_pass_max_tokens=first_pass_max_tokens,
+            retry_max_tokens=retry_max_tokens,
+            selective_guided_retry=selective_guided_retry,
+            length_sort=length_sort,
+            block_counts=block_counts,
+        )
 
     def close(self) -> None:
         if self.llm is not None:
@@ -569,12 +801,28 @@ class OfflineVLLMEngine:
         self.close()
 
 
-def _shard_length_balanced(prompts: Sequence[str], num_workers: int) -> list[list[int]]:
-    """Assign prompt indices round-robin in descending length order to prevent GPU stragglers."""
-    ranked = sorted(range(len(prompts)), key=lambda i: (len(prompts[i]), i), reverse=True)
+def _shard_length_balanced(
+    items: Sequence[Any],
+    num_workers: int,
+    key_fn: Callable[[Any], int] = len,
+) -> list[list[int]]:
+    """Assign item indices using bounded-capacity greedy min-load balancing."""
+    if num_workers <= 0:
+        raise ValueError(f"num_workers must be >= 1, got {num_workers!r}")
     buckets: list[list[int]] = [[] for _ in range(num_workers)]
-    for pos, orig_idx in enumerate(ranked):
-        buckets[pos % num_workers].append(orig_idx)
+    if not items:
+        return buckets
+    weights = [int(key_fn(item)) for item in items]
+    ranked = sorted(range(len(items)), key=lambda i: (weights[i], i), reverse=True)
+    max_bucket = (len(items) + num_workers - 1) // num_workers
+    loads = [0] * num_workers
+    for orig_idx in ranked:
+        worker = min(
+            range(num_workers),
+            key=lambda w: (len(buckets[w]) >= max_bucket, loads[w], w),
+        )
+        buckets[worker].append(orig_idx)
+        loads[worker] += weights[orig_idx]
     return buckets
 
 
@@ -662,12 +910,20 @@ def _dp_worker_loop(
             msg = req_queue.get()
             if msg is None:
                 break
-            batch_id, prompts, kwargs = msg
-            try:
-                outs = engine.generate_with_retry(prompts, **kwargs)
-                resp_queue.put(("result", batch_id, outs))
-            except Exception as exc:
-                resp_queue.put(("error", batch_id, f"{type(exc).__name__}: {exc}"))
+            if isinstance(msg, tuple) and len(msg) == 5 and msg[0] == "chat":
+                _kind, batch_id, system_prompt, user_contents, kwargs = msg
+                try:
+                    outs = engine.generate_chat_with_retry(system_prompt, user_contents, **kwargs)
+                    resp_queue.put(("result", batch_id, outs))
+                except Exception as exc:
+                    resp_queue.put(("error", batch_id, f"{type(exc).__name__}: {exc}"))
+            else:
+                batch_id, prompts, kwargs = msg
+                try:
+                    outs = engine.generate_with_retry(prompts, **kwargs)
+                    resp_queue.put(("result", batch_id, outs))
+                except Exception as exc:
+                    resp_queue.put(("error", batch_id, f"{type(exc).__name__}: {exc}"))
     except (KeyboardInterrupt, SystemExit):
         return
     except BaseException as exc:
@@ -698,6 +954,8 @@ class DataParallelOfflineEngine:
         worker_target: Callable[..., Any] | None = None,
         init_timeout_s: float = 600.0,
         poll_interval_s: float = 0.2,
+        force_spawn: bool = False,
+        wait_until_ready: bool = True,
     ) -> None:
         self.stage_cfg = stage_cfg
         self.gpus = list(gpus) if gpus is not None else detect_gpus()
@@ -707,6 +965,8 @@ class DataParallelOfflineEngine:
         if not self.gpu_ids:
             self.gpu_ids = [0]
 
+        self.tokenizer = tokenizer
+        self._custom_worker_target = worker_target is not None
         self._in_process_engines: list[OfflineVLLMEngine] = []
         self._processes: list[Any] = []
         self._req_queues: list[Any] = []
@@ -715,10 +975,16 @@ class DataParallelOfflineEngine:
         self._next_batch_id: int = 0
         self._init_timeout_s = float(init_timeout_s)
         self._poll_interval_s = float(poll_interval_s)
+        self._ready: bool = False
+        self._close_lock = threading.Lock()
 
         use_in_process = (
             worker_target is None
-            and (len(self.gpu_ids) <= 1 or llm_cls is not None or llm_factory is not None)
+            and (
+                llm_cls is not None
+                or llm_factory is not None
+                or (len(self.gpu_ids) <= 1 and not force_spawn)
+            )
         )
         if use_in_process:
             for idx, phys_id in enumerate(self.gpu_ids):
@@ -736,6 +1002,7 @@ class DataParallelOfflineEngine:
                 )
                 self._in_process_engines.append(eng)
                 self.worker_metadata.append(eng.init_metadata)
+            self._ready = True
         else:
             ctx = mp.get_context("spawn")
             target_fn = worker_target if worker_target is not None else _dp_worker_loop
@@ -753,21 +1020,38 @@ class DataParallelOfflineEngine:
                 self._req_queues.append(req_q)
                 self._resp_queues.append(resp_q)
 
-            try:
-                for proc, resp_q, phys_id in zip(self._processes, self._resp_queues, self.gpu_ids):
-                    status, gid, payload = _recv_from_worker(
-                        proc,
-                        resp_q,
-                        phys_id,
-                        timeout_s=self._init_timeout_s,
-                        poll_s=self._poll_interval_s,
-                    )
-                    if status != "ready":
-                        raise RuntimeError(f"DP worker for GPU {gid} failed to initialize: {payload}")
-                    self.worker_metadata.append(payload)
-            except BaseException:
-                self.close()
-                raise
+            if wait_until_ready:
+                self.wait_ready()
+
+    def wait_ready(self) -> None:
+        """Wait until all spawned DP workers report ready (idempotent)."""
+        with self._close_lock:
+            if self._ready:
+                return
+            procs = list(self._processes)
+            resp_queues = list(self._resp_queues)
+            has_in_proc = bool(self._in_process_engines)
+        if not procs:
+            if has_in_proc:
+                self._ready = True
+                return
+            raise RuntimeError("DataParallelOfflineEngine has been closed")
+        try:
+            for proc, resp_q, phys_id in zip(procs, resp_queues, self.gpu_ids):
+                status, gid, payload = _recv_from_worker(
+                    proc,
+                    resp_q,
+                    phys_id,
+                    timeout_s=self._init_timeout_s,
+                    poll_s=self._poll_interval_s,
+                )
+                if status != "ready":
+                    raise RuntimeError(f"DP worker for GPU {gid} failed to initialize: {payload}")
+                self.worker_metadata.append(payload)
+            self._ready = True
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def num_workers(self) -> int:
@@ -785,11 +1069,19 @@ class DataParallelOfflineEngine:
         block_counts: Sequence[int | None] | None = None,
     ) -> list[GenerationOutput]:
         """Shard prompts length-balanced across GPU workers and restore input order."""
+        if not self._ready and self._processes:
+            self.wait_ready()
         if not prompts:
             return []
 
-        if self._in_process_engines and len(self._in_process_engines) == 1:
-            return self._in_process_engines[0].generate_with_retry(
+        with self._close_lock:
+            in_process_engines = list(self._in_process_engines)
+            procs = list(self._processes)
+            req_queues = list(self._req_queues)
+            resp_queues = list(self._resp_queues)
+
+        if in_process_engines and len(in_process_engines) == 1:
+            return in_process_engines[0].generate_with_retry(
                 prompts,
                 task=task,
                 first_pass_max_tokens=first_pass_max_tokens,
@@ -799,13 +1091,14 @@ class DataParallelOfflineEngine:
                 block_counts=block_counts,
             )
 
-        if self.num_workers <= 0:
+        num_workers = len(in_process_engines) if in_process_engines else len(procs)
+        if num_workers <= 0:
             raise RuntimeError("DataParallelOfflineEngine has been closed")
 
-        buckets = _shard_length_balanced(prompts, self.num_workers)
+        buckets = _shard_length_balanced(prompts, num_workers)
         results: list[GenerationOutput | None] = [None] * len(prompts)
 
-        if self._in_process_engines:
+        if in_process_engines:
             for worker_idx, idxs in enumerate(buckets):
                 if not idxs:
                     continue
@@ -813,7 +1106,7 @@ class DataParallelOfflineEngine:
                 shard_blocks = (
                     [block_counts[i] for i in idxs] if block_counts is not None else None
                 )
-                outs = self._in_process_engines[worker_idx].generate_with_retry(
+                outs = in_process_engines[worker_idx].generate_with_retry(
                     shard_prompts,
                     task=task,
                     first_pass_max_tokens=first_pass_max_tokens,
@@ -822,6 +1115,10 @@ class DataParallelOfflineEngine:
                     length_sort=length_sort,
                     block_counts=shard_blocks,
                 )
+                if len(outs) != len(idxs):
+                    raise RuntimeError(
+                        f"DP worker {worker_idx} output count mismatch: expected {len(idxs)}, got {len(outs)}"
+                    )
                 for orig_idx, out in zip(idxs, outs):
                     results[orig_idx] = out
         else:
@@ -844,13 +1141,13 @@ class DataParallelOfflineEngine:
                     }
                     batch_id = self._next_batch_id
                     self._next_batch_id += 1
-                    self._req_queues[worker_idx].put((batch_id, shard_prompts, kwargs))
+                    req_queues[worker_idx].put((batch_id, shard_prompts, kwargs))
                     active_workers.append((worker_idx, batch_id, idxs))
 
                 for worker_idx, expected_batch_id, idxs in active_workers:
                     status, wid, payload = _recv_from_worker(
-                        self._processes[worker_idx],
-                        self._resp_queues[worker_idx],
+                        procs[worker_idx],
+                        resp_queues[worker_idx],
                         self.gpu_ids[worker_idx],
                         poll_s=self._poll_interval_s,
                     )
@@ -862,6 +1159,155 @@ class DataParallelOfflineEngine:
                         raise RuntimeError(
                             f"DP worker {worker_idx} batch_id mismatch: expected {expected_batch_id}, got {wid}"
                         )
+                    if not isinstance(payload, (list, tuple)) or len(payload) != len(idxs):
+                        got_len = (
+                            len(payload)
+                            if isinstance(payload, (list, tuple))
+                            else type(payload).__name__
+                        )
+                        raise RuntimeError(
+                            f"DP worker {worker_idx} output count mismatch: expected {len(idxs)}, got {got_len}"
+                        )
+                    for orig_idx, out in zip(idxs, payload):
+                        results[orig_idx] = out
+            except BaseException:
+                self.close()
+                raise
+
+        return [r for r in results if r is not None]
+
+    def generate_chat_with_retry(
+        self,
+        system_prompt: str,
+        user_contents: Sequence[str],
+        *,
+        task: str | None = None,
+        first_pass_max_tokens: int | None = None,
+        retry_max_tokens: int | None = None,
+        selective_guided_retry: bool = True,
+        length_sort: bool | None = None,
+        block_counts: Sequence[int | None] | None = None,
+    ) -> list[GenerationOutput]:
+        """Shard chat inputs length-balanced across GPU workers and restore input order."""
+        if not self._ready and self._processes:
+            self.wait_ready()
+        if not user_contents:
+            return []
+
+        if self._custom_worker_target:
+            prompts = format_qwen3_chat_prompts_batch(
+                system_prompt,
+                user_contents,
+                tokenizer=self.tokenizer,
+            )
+            return self.generate_with_retry(
+                prompts,
+                task=task,
+                first_pass_max_tokens=first_pass_max_tokens,
+                retry_max_tokens=retry_max_tokens,
+                selective_guided_retry=selective_guided_retry,
+                length_sort=length_sort,
+                block_counts=block_counts,
+            )
+
+        with self._close_lock:
+            in_process_engines = list(self._in_process_engines)
+            procs = list(self._processes)
+            req_queues = list(self._req_queues)
+            resp_queues = list(self._resp_queues)
+
+        if in_process_engines and len(in_process_engines) == 1:
+            return in_process_engines[0].generate_chat_with_retry(
+                system_prompt,
+                user_contents,
+                task=task,
+                first_pass_max_tokens=first_pass_max_tokens,
+                retry_max_tokens=retry_max_tokens,
+                selective_guided_retry=selective_guided_retry,
+                length_sort=length_sort,
+                block_counts=block_counts,
+            )
+
+        num_workers = len(in_process_engines) if in_process_engines else len(procs)
+        if num_workers <= 0:
+            raise RuntimeError("DataParallelOfflineEngine has been closed")
+
+        buckets = _shard_length_balanced(user_contents, num_workers, len)
+        results: list[GenerationOutput | None] = [None] * len(user_contents)
+
+        if in_process_engines:
+            for worker_idx, idxs in enumerate(buckets):
+                if not idxs:
+                    continue
+                shard_users = [user_contents[i] for i in idxs]
+                shard_blocks = (
+                    [block_counts[i] for i in idxs] if block_counts is not None else None
+                )
+                outs = in_process_engines[worker_idx].generate_chat_with_retry(
+                    system_prompt,
+                    shard_users,
+                    task=task,
+                    first_pass_max_tokens=first_pass_max_tokens,
+                    retry_max_tokens=retry_max_tokens,
+                    selective_guided_retry=selective_guided_retry,
+                    length_sort=length_sort,
+                    block_counts=shard_blocks,
+                )
+                if len(outs) != len(idxs):
+                    raise RuntimeError(
+                        f"DP worker {worker_idx} output count mismatch: expected {len(idxs)}, got {len(outs)}"
+                    )
+                for orig_idx, out in zip(idxs, outs):
+                    results[orig_idx] = out
+        else:
+            active_workers: list[tuple[int, int, list[int]]] = []
+            try:
+                for worker_idx, idxs in enumerate(buckets):
+                    if not idxs:
+                        continue
+                    shard_users = [user_contents[i] for i in idxs]
+                    shard_blocks = (
+                        [block_counts[i] for i in idxs] if block_counts is not None else None
+                    )
+                    kwargs = {
+                        "task": task,
+                        "first_pass_max_tokens": first_pass_max_tokens,
+                        "retry_max_tokens": retry_max_tokens,
+                        "selective_guided_retry": selective_guided_retry,
+                        "length_sort": length_sort,
+                        "block_counts": shard_blocks,
+                    }
+                    batch_id = self._next_batch_id
+                    self._next_batch_id += 1
+                    req_queues[worker_idx].put(
+                        ("chat", batch_id, system_prompt, shard_users, kwargs)
+                    )
+                    active_workers.append((worker_idx, batch_id, idxs))
+
+                for worker_idx, expected_batch_id, idxs in active_workers:
+                    status, wid, payload = _recv_from_worker(
+                        procs[worker_idx],
+                        resp_queues[worker_idx],
+                        self.gpu_ids[worker_idx],
+                        poll_s=self._poll_interval_s,
+                    )
+                    if status != "result":
+                        raise RuntimeError(
+                            f"DP worker {worker_idx} failed during generation: {payload}"
+                        )
+                    if wid != expected_batch_id:
+                        raise RuntimeError(
+                            f"DP worker {worker_idx} batch_id mismatch: expected {expected_batch_id}, got {wid}"
+                        )
+                    if not isinstance(payload, (list, tuple)) or len(payload) != len(idxs):
+                        got_len = (
+                            len(payload)
+                            if isinstance(payload, (list, tuple))
+                            else type(payload).__name__
+                        )
+                        raise RuntimeError(
+                            f"DP worker {worker_idx} output count mismatch: expected {len(idxs)}, got {got_len}"
+                        )
                     for orig_idx, out in zip(idxs, payload):
                         results[orig_idx] = out
             except BaseException:
@@ -871,50 +1317,52 @@ class DataParallelOfflineEngine:
         return [r for r in results if r is not None]
 
     def close(self) -> None:
-        for eng in self._in_process_engines:
-            eng.close()
-        self._in_process_engines.clear()
+        with self._close_lock:
+            self._ready = False
+            for eng in self._in_process_engines:
+                eng.close()
+            self._in_process_engines.clear()
 
-        for req_q in self._req_queues:
-            try:
-                req_q.put_nowait(None)
-            except Exception:
-                pass
-        for resp_q in self._resp_queues:
-            _drain_queue_nonblocking(resp_q)
+            for req_q in self._req_queues:
+                try:
+                    req_q.put_nowait(None)
+                except Exception:
+                    pass
+            for resp_q in self._resp_queues:
+                _drain_queue_nonblocking(resp_q)
 
-        for idx, proc in enumerate(self._processes):
-            try:
-                proc.join(timeout=5.0)
-                if idx < len(self._resp_queues):
-                    _drain_queue_nonblocking(self._resp_queues[idx])
-                if proc.is_alive():
-                    proc.terminate()
+            for idx, proc in enumerate(self._processes):
+                try:
+                    proc.join(timeout=5.0)
                     if idx < len(self._resp_queues):
                         _drain_queue_nonblocking(self._resp_queues[idx])
-                    proc.join(timeout=5.0)
-                if proc.is_alive():
-                    proc.kill()
-                    proc.join(timeout=2.0)
-            except Exception:
-                pass
+                    if proc.is_alive():
+                        proc.terminate()
+                        if idx < len(self._resp_queues):
+                            _drain_queue_nonblocking(self._resp_queues[idx])
+                        proc.join(timeout=5.0)
+                    if proc.is_alive():
+                        proc.kill()
+                        proc.join(timeout=2.0)
+                except Exception:
+                    pass
 
-        for resp_q in self._resp_queues:
-            _drain_queue_nonblocking(resp_q)
+            for resp_q in self._resp_queues:
+                _drain_queue_nonblocking(resp_q)
 
-        for q in (*self._req_queues, *self._resp_queues):
-            try:
-                q.close()
-            except Exception:
-                pass
-            try:
-                q.cancel_join_thread()
-            except Exception:
-                pass
+            for q in (*self._req_queues, *self._resp_queues):
+                try:
+                    q.close()
+                except Exception:
+                    pass
+                try:
+                    q.cancel_join_thread()
+                except Exception:
+                    pass
 
-        self._processes.clear()
-        self._req_queues.clear()
-        self._resp_queues.clear()
+            self._processes.clear()
+            self._req_queues.clear()
+            self._resp_queues.clear()
 
     def __enter__(self) -> DataParallelOfflineEngine:
         return self

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Sequence, TypeVar
+from typing import Any, Callable, Mapping, Sequence, TypeVar
+
+try:
+    import orjson as _orjson  # type: ignore
+except ImportError:
+    _orjson = None
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -133,6 +138,27 @@ SEGMENTATION_JSON_SCHEMA: dict[str, Any] = {
 _THINK_BLOCK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
+_MISSING = object()
+_PUBLICATION_TYPES_SET: frozenset[str] = frozenset(PUBLICATION_TYPES)
+_CITATION_NULLABLE_STR_KEYS: tuple[str, ...] = (
+    "collab",
+    "article_title",
+    "source",
+    "year",
+    "volume",
+    "issue",
+    "fpage",
+    "lpage",
+    "doi",
+    "pmid",
+)
+_QWEN3_CHAT_TAIL = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+_CHAT_TEMPLATE_PARITY_PROBES: tuple[str, ...] = (
+    "Coffey Amanda (1999) The Ethnographic Self.",
+    "\n\n  [1] Leading newlines and spaces",
+    "   \t\nTabbed leading whitespace",
+)
+
 
 def get_segmentation_system_prompt(variant: str = "default") -> str:
     """Return the segmentation system prompt for the requested variant."""
@@ -168,6 +194,176 @@ def format_qwen3_chat_prompt(
         f"<|im_start|>user\n{user_content}<|im_end|>\n"
         f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
     )
+
+
+def format_qwen3_chat_prompts_batch(
+    system_prompt: str,
+    user_contents: Sequence[str],
+    tokenizer: Any | None = None,
+) -> list[str]:
+    """Format a batch of Qwen3 non-thinking chat prompts with minimal template overhead."""
+    if not user_contents:
+        return []
+    head = f"<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n"
+    tail = _QWEN3_CHAT_TAIL
+    if tokenizer is None or not hasattr(tokenizer, "apply_chat_template"):
+        return [f"{head}{u}{tail}" for u in user_contents]
+
+    first = format_qwen3_chat_prompt(system_prompt, user_contents[0], tokenizer=tokenizer)
+    if len(user_contents) == 1:
+        return [first]
+    if first == f"{head}{user_contents[0]}{tail}":
+        return [first, *(f"{head}{u}{tail}" for u in user_contents[1:])]
+    return [
+        first,
+        *(format_qwen3_chat_prompt(system_prompt, u, tokenizer=tokenizer) for u in user_contents[1:]),
+    ]
+
+
+def _extract_token_ids(raw: Any) -> list[int]:
+    """Extract a flat list of integer token IDs from tokenizer outputs."""
+    if isinstance(raw, Mapping):
+        if "input_ids" not in raw:
+            raise TypeError(f"Mapping tokenizer output missing 'input_ids': {list(raw.keys())}")
+        raw = raw["input_ids"]
+    elif hasattr(raw, "input_ids"):
+        raw = getattr(raw, "input_ids")
+    elif hasattr(raw, "ids") and not isinstance(raw, (list, tuple, str, bytes)):
+        raw = getattr(raw, "ids")
+
+    if hasattr(raw, "tolist") and callable(raw.tolist):
+        raw = raw.tolist()
+
+    if isinstance(raw, (list, tuple)):
+        if len(raw) == 1 and isinstance(raw[0], (list, tuple)):
+            raw = raw[0]
+        out: list[int] = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise TypeError(f"Expected int token ID, got {type(item).__name__}")
+            out.append(int(item))
+        return out
+
+    raise TypeError(f"Unsupported token IDs container: {type(raw).__name__}")
+
+
+class CompiledChatTemplate:
+    """Pre-tokenized Qwen3 chat template with verified lossless BPE boundary splicing.
+
+    Splits the static prefix before the user-turn newline (`<|im_start|>user`) and
+    encodes `"\\n" + u` per item so Qwen3 BPE merges between the turn newline and
+    leading whitespace or newlines in `u` match `apply_chat_template` bit-for-bit.
+    """
+
+    def __init__(self, tokenizer: Any, system_prompt: str) -> None:
+        self.tokenizer = tokenizer
+        self.system_prompt = system_prompt
+        self.prefix_no_nl = f"<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user"
+        self.suffix = _QWEN3_CHAT_TAIL
+        self.prefix_ids: list[int] = []
+        self.suffix_ids: list[int] = []
+        self.use_fast_splice: bool = False
+        self._compile_and_verify()
+
+    def _encode_single(self, text: str) -> list[int]:
+        if hasattr(self.tokenizer, "encode"):
+            try:
+                return _extract_token_ids(self.tokenizer.encode(text, add_special_tokens=False))
+            except TypeError:
+                return _extract_token_ids(self.tokenizer.encode(text))
+        if callable(self.tokenizer):
+            return _extract_token_ids(self.tokenizer(text, add_special_tokens=False))
+        raise TypeError(
+            f"Tokenizer {type(self.tokenizer).__name__} supports neither encode() nor __call__()"
+        )
+
+    def _encode_texts_no_special(self, texts: list[str]) -> list[list[int]]:
+        if callable(self.tokenizer):
+            try:
+                batch = self.tokenizer(
+                    texts,
+                    add_special_tokens=False,
+                    return_attention_mask=False,
+                )
+                if isinstance(batch, Mapping) and "input_ids" in batch:
+                    raw_ids = batch["input_ids"]
+                elif hasattr(batch, "input_ids"):
+                    raw_ids = getattr(batch, "input_ids")
+                else:
+                    raw_ids = batch
+                if isinstance(raw_ids, (list, tuple)) and len(raw_ids) == len(texts):
+                    return [_extract_token_ids(row) for row in raw_ids]
+            except TypeError:
+                pass
+        return [self._encode_single(text) for text in texts]
+
+    def _apply_template_ids(self, user_content: str) -> list[int]:
+        raw = self.tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        return _extract_token_ids(raw)
+
+    def _compile_and_verify(self) -> None:
+        if not hasattr(self.tokenizer, "apply_chat_template"):
+            return
+        try:
+            prefix_ids = self._encode_single(self.prefix_no_nl)
+            suffix_ids = self._encode_single(self.suffix)
+            probe_mids = self._encode_texts_no_special(
+                [f"\n{probe}" for probe in _CHAT_TEMPLATE_PARITY_PROBES]
+            )
+            for probe, mid_ids in zip(_CHAT_TEMPLATE_PARITY_PROBES, probe_mids):
+                ref_ids = self._apply_template_ids(probe)
+                if prefix_ids + mid_ids + suffix_ids != ref_ids:
+                    return
+        except Exception:
+            return
+
+        self.prefix_ids = prefix_ids
+        self.suffix_ids = suffix_ids
+        self.use_fast_splice = True
+
+    def _encode_fallback_item(self, user_content: str) -> list[int]:
+        if hasattr(self.tokenizer, "apply_chat_template"):
+            try:
+                return self._apply_template_ids(user_content)
+            except TypeError:
+                pass
+        rendered = format_qwen3_chat_prompt(
+            self.system_prompt,
+            user_content,
+            tokenizer=self.tokenizer,
+        )
+        return self._encode_single(rendered)
+
+    def encode_batch(
+        self,
+        user_contents: Sequence[str],
+        chunk_size: int = 4096,
+    ) -> list[list[int]]:
+        """Encode user turns into full chat prompt token ID lists."""
+        if not user_contents:
+            return []
+        if not self.use_fast_splice:
+            return [self._encode_fallback_item(u) for u in user_contents]
+
+        step = max(1, int(chunk_size))
+        prefix_ids = self.prefix_ids
+        suffix_ids = self.suffix_ids
+        results: list[list[int]] = []
+        total = len(user_contents)
+        for start in range(0, total, step):
+            chunk = user_contents[start : start + step]
+            prefixed = [f"\n{u}" for u in chunk]
+            mids = self._encode_texts_no_special(prefixed)
+            results.extend(prefix_ids + mid + suffix_ids for mid in mids)
+        return results
 
 
 def format_citation_prompt(raw_citation: str, tokenizer: Any | None = None) -> str:
@@ -216,12 +412,62 @@ def unsort_items(results: Sequence[R], inv_perm: Sequence[int]) -> list[R]:
     return [results[pos] for pos in inv_perm]
 
 
+def _is_valid_citation_dict(instance: Any) -> bool:
+    """Fast O(1) pigeonhole validator for CITATION_JSON_SCHEMA."""
+    if type(instance) is not dict or len(instance) != 12:
+        return False
+    authors = instance.get("authors", _MISSING)
+    if type(authors) is not list:
+        return False
+    for author in authors:
+        if type(author) is not dict or len(author) != 2:
+            return False
+        if (
+            type(author.get("surname")) is not str
+            or type(author.get("given_names")) is not str
+        ):
+            return False
+    for key in _CITATION_NULLABLE_STR_KEYS:
+        val = instance.get(key, _MISSING)
+        if val is not None and type(val) is not str:
+            return False
+    pub_type = instance.get("publication_type", _MISSING)
+    if type(pub_type) is not str or pub_type not in _PUBLICATION_TYPES_SET:
+        return False
+    return True
+
+
+def _is_valid_segmentation_dict(instance: Any) -> bool:
+    """Fast O(1) pigeonhole validator for SEGMENTATION_JSON_SCHEMA."""
+    if type(instance) is not dict or len(instance) != 3:
+        return False
+    start = instance.get("start", _MISSING)
+    if start is not None and type(start) is not int:
+        return False
+    end = instance.get("end", _MISSING)
+    if end is not None and type(end) is not int:
+        return False
+    ref_starts = instance.get("ref_starts", _MISSING)
+    if type(ref_starts) is not list:
+        return False
+    for idx in ref_starts:
+        if type(idx) is not int:
+            return False
+    return True
+
+
 def validate_json_schema_value(
     instance: Any,
     schema: dict[str, Any],
     path: str = "$",
 ) -> list[str]:
     """Validate a Python value against the JSON Schema subset used by citation and segmentation schemas."""
+    if path == "$":
+        if schema is CITATION_JSON_SCHEMA and _is_valid_citation_dict(instance):
+            return []
+        if schema is SEGMENTATION_JSON_SCHEMA and _is_valid_segmentation_dict(instance):
+            return []
+
     errors: list[str] = []
     if "anyOf" in schema:
         for branch in schema["anyOf"]:
@@ -282,17 +528,35 @@ def _decode_json_object(raw_text: str) -> tuple[dict[str, Any] | None, list[str]
         return None, ["empty model output"]
 
     cleaned = raw_text.strip()
-    try:
-        parsed = json.loads(cleaned)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        stripped = _THINK_BLOCK_RE.sub("", cleaned).strip()
-        fence_match = _CODE_FENCE_RE.match(stripped)
-        if fence_match:
-            stripped = fence_match.group(1).strip()
+    parsed: Any = None
+    decoded = False
+    if _orjson is not None:
         try:
-            parsed = json.loads(stripped)
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            return None, [f"invalid JSON: {exc}"]
+            parsed = _orjson.loads(cleaned)
+            decoded = True
+        except (TypeError, ValueError):
+            pass
+
+    if not decoded:
+        try:
+            parsed = json.loads(cleaned)
+            decoded = True
+        except (json.JSONDecodeError, TypeError, ValueError):
+            stripped = _THINK_BLOCK_RE.sub("", cleaned).strip()
+            fence_match = _CODE_FENCE_RE.match(stripped)
+            if fence_match:
+                stripped = fence_match.group(1).strip()
+            if _orjson is not None:
+                try:
+                    parsed = _orjson.loads(stripped)
+                    decoded = True
+                except (TypeError, ValueError):
+                    pass
+            if not decoded:
+                try:
+                    parsed = json.loads(stripped)
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                    return None, [f"invalid JSON: {exc}"]
 
     if not isinstance(parsed, dict):
         return None, [f"expected JSON object, got {type(parsed).__name__}"]

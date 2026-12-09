@@ -6,7 +6,10 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
+from typing import Any, Sequence
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -31,6 +34,9 @@ from citation_reference_inference.eval.segmentation_scorer import (
     is_valid_segmentation_prediction,
     score_segmentation,
 )
+from citation_reference_inference.gpu import GPUInfo
+from citation_reference_inference.offline import GenerationOutput
+from citation_reference_inference.pipeline import parse_citations as real_parse_citations
 
 WORKSPACE_EVAL_DIR = (
     REPO_ROOT.parent / "data" / "multilingual-ojs-citation-parsing-eval" / "data"
@@ -329,6 +335,228 @@ class TestCitationAndSegmentationScorers(unittest.TestCase):
         md = format_eval_markdown({"verify_dataset": report})
         self.assertIn("6691", md)
         self.assertIn("0.9439", md)
+
+    def test_coalesced_citation_eval_and_split_gpu_parallel_all(self) -> None:
+        gold_ojs_1 = {
+            "authors": [{"surname": "Smith", "given_names": "J."}],
+            "collab": None,
+            "article_title": "OJS One",
+            "source": "OJS Journal",
+            "year": "2020",
+            "volume": "1",
+            "issue": None,
+            "fpage": "1",
+            "lpage": "10",
+            "doi": None,
+            "pmid": None,
+            "publication_type": "journal",
+        }
+        gold_ojs_2 = dict(gold_ojs_1, article_title="OJS Two", year="2021")
+        gold_pmc_1 = dict(gold_ojs_1, article_title="PMC One", source="PMC Journal")
+        gold_pmc_2 = dict(gold_ojs_1, article_title="PMC Two", source="PMC Journal")
+        by_raw = {
+            "Raw OJS 1": gold_ojs_1,
+            "Raw OJS 2": gold_ojs_2,
+            "Raw PMC 1": gold_pmc_1,
+            "Raw PMC 2": gold_pmc_2,
+        }
+
+        class _GoldParseEngine:
+            def generate_with_retry(self, prompts: Sequence[str], **kwargs: Any) -> list[GenerationOutput]:
+                outs: list[GenerationOutput] = []
+                for p in prompts:
+                    user_seg = p.split("<|im_start|>user\n", 1)[-1].split("<|im_end|>", 1)[0]
+                    outs.append(GenerationOutput(text=json.dumps(by_raw[user_seg]), output_tokens=30))
+                return outs
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = Path(tmpdir)
+            (d / "ojs_test.jsonl").write_text(
+                json.dumps({"id": "o1", "script": "ascii_latin", "raw_citation": "Raw OJS 1", "gold_parsed": gold_ojs_1}) + "\n"
+                + json.dumps({"id": "o2", "script": "cyrillic", "raw_citation": "Raw OJS 2", "gold_parsed": gold_ojs_2}) + "\n",
+                encoding="utf-8",
+            )
+            (d / "pmc_test.jsonl").write_text(
+                json.dumps({"id": "p1", "script": "ascii_latin", "raw_citation": "Raw PMC 1", "gold_parsed": gold_pmc_1}) + "\n"
+                + json.dumps({"id": "p2", "script": "ascii_latin", "raw_citation": "Raw PMC 2", "gold_parsed": gold_pmc_2}) + "\n",
+                encoding="utf-8",
+            )
+
+            parse_calls: list[int] = []
+
+            def _spy_parse_citations(inputs: Any, **kwargs: Any) -> Any:
+                parse_calls.append(len(inputs))
+                return real_parse_citations(inputs, **kwargs)
+
+            # Missing split fails before invoking parse_citations.
+            with patch("citation_reference_inference.pipeline.parse_citations", side_effect=_spy_parse_citations):
+                with self.assertRaises(FileNotFoundError):
+                    run_evaluation(
+                        task="citation",
+                        dataset_dir=d,
+                        splits=("ojs_test", "missing_split"),
+                        parse_engine=_GoldParseEngine(),
+                    )
+            self.assertEqual(parse_calls, [])
+
+            # Multiple splits coalesce into a single parse_citations call.
+            with patch("citation_reference_inference.pipeline.parse_citations", side_effect=_spy_parse_citations):
+                report = run_evaluation(
+                    task="citation",
+                    dataset_dir=d,
+                    splits=("ojs_test", "pmc_test"),
+                    parse_engine=_GoldParseEngine(),
+                )
+            self.assertEqual(parse_calls, [4])
+            self.assertEqual(report["citation"]["ojs_test"]["mean_score_raw"], 1.0)
+            self.assertIn("ojs_pop_weighted_score", report["citation"]["ojs_test"])
+            self.assertEqual(report["citation"]["pmc_test"]["mean_score_raw"], 1.0)
+            self.assertNotIn("ojs_pop_weighted_score", report["citation"]["pmc_test"])
+
+            # task="all" caches ojs_test rows and boots split GPU pools concurrently on >= 2 GPUs.
+            h200_2 = [
+                GPUInfo(0, "NVIDIA H200", 141_000, (9, 0)),
+                GPUInfo(1, "NVIDIA H200", 141_000, (9, 0)),
+            ]
+            boot_events: list[str] = []
+            read_files: list[str] = []
+            orig_load_jsonl = __import__(
+                "citation_reference_inference.eval.runner", fromlist=["_load_jsonl"]
+            )._load_jsonl
+
+            def _spy_load_jsonl(path: Path) -> list[dict[str, Any]]:
+                read_files.append(path.name)
+                return orig_load_jsonl(path)
+
+            class _FakeEvalDP:
+                def __init__(self, stage_cfg: Any, **kwargs: Any) -> None:
+                    self.stage = stage_cfg.stage
+                    boot_events.append(f"init:{self.stage}:{list(kwargs['gpu_ids'])}")
+
+                def wait_ready(self) -> None:
+                    boot_events.append(f"ready:{self.stage}")
+
+                def generate_chat_with_retry(
+                    self,
+                    system_prompt: str,
+                    user_contents: Sequence[str],
+                    **kwargs: Any,
+                ) -> list[GenerationOutput]:
+                    if self.stage == "citation":
+                        return [
+                            GenerationOutput(text=json.dumps(by_raw[u]), output_tokens=25)
+                            for u in user_contents
+                        ]
+                    return [
+                        GenerationOutput(
+                            text=json.dumps({"start": None, "end": None, "ref_starts": []}),
+                            output_tokens=10,
+                        )
+                        for _ in user_contents
+                    ]
+
+                def close(self) -> None:
+                    boot_events.append(f"close:{self.stage}")
+
+            with (
+                patch("citation_reference_inference.eval.runner._load_jsonl", side_effect=_spy_load_jsonl),
+                patch(
+                    "citation_reference_inference.eval.runner.verify_dataset_scores",
+                    return_value={
+                        "total_checked": 0,
+                        "mismatches": 0,
+                        "ojs_stratified": {"n": 0, "grobid_crf": 0.0, "pmc_dr_grpo_canon": 0.0, "multilingual_raw": 0.0},
+                        "ojs_pop_weighted": {"n": 0, "grobid_crf": 0.0, "pmc_dr_grpo_canon": 0.0, "multilingual_raw": 0.0},
+                        "pmc_unseen_journals": {"n": 0, "grobid_crf": 0.0, "pmc_dr_grpo_canon": 0.0, "multilingual_raw": 0.0},
+                    },
+                ),
+                patch("citation_reference_inference.gpu.detect_gpus", return_value=h200_2),
+                patch("citation_reference_inference.gpu.get_physical_gpu_ids", return_value=[0, 1]),
+                patch("citation_reference_inference.offline.DataParallelOfflineEngine", _FakeEvalDP),
+            ):
+                all_report = run_evaluation(
+                    task="all",
+                    dataset_dir=d,
+                    splits=("ojs_test", "pmc_test"),
+                    backend="offline",
+                    num_seg_docs=6,
+                )
+
+            self.assertEqual(read_files.count("ojs_test.jsonl"), 1)
+            self.assertEqual(
+                boot_events[:4],
+                [
+                    "init:segmentation:[0]",
+                    "init:citation:[1]",
+                    "ready:segmentation",
+                    "ready:citation",
+                ],
+            )
+            self.assertIn("close:segmentation", boot_events)
+            self.assertIn("close:citation", boot_events)
+            self.assertEqual(all_report["citation"]["ojs_test"]["mean_score_raw"], 1.0)
+            self.assertEqual(all_report["segmentation"]["num_docs"], 6)
+
+            # Multi-GPU eval teardown cancels, closes both pools, and joins eval-parallel threads on error.
+            seg_enter = threading.Event()
+            seg_unblock = threading.Event()
+            teardown_events: list[str] = []
+
+            class _FailingEvalDP:
+                def __init__(self, stage_cfg: Any, **kwargs: Any) -> None:
+                    self.stage = stage_cfg.stage
+
+                def wait_ready(self) -> None:
+                    return
+
+                def generate_chat_with_retry(
+                    self,
+                    system_prompt: str,
+                    user_contents: Sequence[str],
+                    **kwargs: Any,
+                ) -> list[GenerationOutput]:
+                    if self.stage == "segmentation":
+                        seg_enter.set()
+                        seg_unblock.wait(timeout=5.0)
+                        raise RuntimeError("seg aborted on close")
+                    seg_enter.wait(timeout=5.0)
+                    raise RuntimeError("simulated citation eval error")
+
+                def close(self) -> None:
+                    teardown_events.append(f"close:{self.stage}")
+                    if self.stage == "segmentation":
+                        seg_unblock.set()
+
+            with (
+                patch(
+                    "citation_reference_inference.eval.runner.verify_dataset_scores",
+                    return_value={
+                        "total_checked": 0,
+                        "mismatches": 0,
+                        "ojs_stratified": {"n": 0, "grobid_crf": 0.0, "pmc_dr_grpo_canon": 0.0, "multilingual_raw": 0.0},
+                        "ojs_pop_weighted": {"n": 0, "grobid_crf": 0.0, "pmc_dr_grpo_canon": 0.0, "multilingual_raw": 0.0},
+                        "pmc_unseen_journals": {"n": 0, "grobid_crf": 0.0, "pmc_dr_grpo_canon": 0.0, "multilingual_raw": 0.0},
+                    },
+                ),
+                patch("citation_reference_inference.gpu.detect_gpus", return_value=h200_2),
+                patch("citation_reference_inference.gpu.get_physical_gpu_ids", return_value=[0, 1]),
+                patch("citation_reference_inference.offline.DataParallelOfflineEngine", _FailingEvalDP),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated citation eval error"):
+                    run_evaluation(
+                        task="all",
+                        dataset_dir=d,
+                        splits=("ojs_test",),
+                        backend="offline",
+                        num_seg_docs=4,
+                    )
+
+            self.assertIn("close:segmentation", teardown_events)
+            self.assertIn("close:citation", teardown_events)
+            alive_eval_threads = [
+                t for t in threading.enumerate() if t.name.startswith("eval-parallel") and t.is_alive()
+            ]
+            self.assertEqual(alive_eval_threads, [])
 
 
 if __name__ == "__main__":

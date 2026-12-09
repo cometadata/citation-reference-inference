@@ -9,6 +9,7 @@
 #   "requests>=2.31.0",
 #   "openai>=1.40.0",
 #   "pyyaml>=6.0",
+#   "orjson>=3.9.0",
 #   "vllm>=0.16.0",
 #   "transformers>=4.48.0",
 #   "citation-reference-inference @ git+https://github.com/cometadata/citation-reference-inference.git",
@@ -73,6 +74,12 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
+def _parse_optional_bool(raw: str | None) -> bool | None:
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
 def _handle_termination(signum: int, _frame: Any) -> None:
     """Async-signal-safe termination handler avoiding logging locks and re-entrant flushes."""
     global _SHUTDOWN_REQUESTED, _TERMINATION_SIGNUM
@@ -132,12 +139,14 @@ def run_from_env(
     batch_size = int(batch_size_raw) if batch_size_raw else None
     pdf_chunk_raw = cfg_env.get("PDF_CHUNK_SIZE", "").strip()
     pdf_chunk_size = int(pdf_chunk_raw) if pdf_chunk_raw else None
+    super_chunk_raw = cfg_env.get("SUPER_CHUNK_DOCS", "").strip()
+    super_chunk_docs = int(super_chunk_raw) if super_chunk_raw else None
     shard_size = int(cfg_env.get("SHARD_SIZE", "50000").strip())
     write_parquet = _parse_bool(cfg_env.get("WRITE_PARQUET"), default=False)
     eval_dataset_dir = cfg_env.get("EVAL_DATASET_DIR", "").strip() or None
     no_resume = _parse_bool(cfg_env.get("NO_RESUME"), default=False)
-    dual_resident = _parse_bool(cfg_env.get("DUAL_RESIDENT"), default=False)
-    presplit_merged = _parse_bool(cfg_env.get("PRESPLIT_MERGED"), default=False)
+    dual_resident = _parse_optional_bool(cfg_env.get("DUAL_RESIDENT"))
+    presplit_merged = _parse_optional_bool(cfg_env.get("PRESPLIT_MERGED"))
     seg_base_url = cfg_env.get("SEG_BASE_URL", "").strip() or None
     parse_base_url = cfg_env.get("PARSE_BASE_URL", "").strip() or None
     config_name = cfg_env.get("CONFIG_PATH", "default_pipeline").strip()
@@ -250,6 +259,7 @@ def run_from_env(
                 parse_base_url=parse_base_url,
                 precision=precision,
                 pdf_chunk_size=pdf_chunk_size,
+                super_chunk_docs=super_chunk_docs,
                 batch_size=batch_size,
                 shard_size=shard_size,
                 dual_resident=dual_resident,
